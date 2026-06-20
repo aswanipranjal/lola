@@ -6,7 +6,8 @@ from lola.asr import (
     MoonshineMicASR,
     ParakeetTranscriber,
 )
-from lola.cli import _parse_device, build_asr, parse_args
+from lola.cli import _parse_device, build_asr, build_tool_executor, parse_args
+from lola.tools import PeekabooToolExecutor
 
 
 class CliTest(unittest.TestCase):
@@ -251,11 +252,26 @@ class CliTest(unittest.TestCase):
         self.assertEqual(args.ollama_timeout, 3)
         self.assertTrue(args.debug_intent)
 
+    def test_ollama_timeout_default_is_long_enough_for_local_14b(self):
+        args = parse_args([])
+
+        self.assertEqual(args.ollama_timeout, 30.0)
+
     def test_ollama_intent_provider_is_default(self):
         args = parse_args([])
 
         self.assertEqual(args.intent_provider, "ollama")
         self.assertFalse(args.intent_require_wake)
+
+    def test_builds_peekaboo_tool_executor(self):
+        args = parse_args(["--tools", "peekaboo"])
+
+        self.assertIsInstance(build_tool_executor(args), PeekabooToolExecutor)
+
+    def test_parses_agent_max_steps(self):
+        args = parse_args(["--agent-max-steps", "6"])
+
+        self.assertEqual(args.agent_max_steps, 6)
 
 
 if __name__ == "__main__":

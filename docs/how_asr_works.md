@@ -191,7 +191,7 @@
   -> buffered AudioUtterance
   -> ASR model
   -> SpeechSegment(text="open brave browser")
-  -> Ollama/rule intent parser
+  -> Ollama intent parser
   -> tool executor
 
   For Moonshine:

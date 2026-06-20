@@ -1,7 +1,32 @@
+import json
+import subprocess
 import unittest
+from dataclasses import dataclass, field
 
 from lola.events import Intent
-from lola.tools import DryRunToolExecutor
+from lola.tools import AppleScriptToolExecutor, DryRunToolExecutor, PeekabooToolExecutor
+
+
+@dataclass
+class FakeRunner:
+    calls: list[tuple[list[str], bytes | None]] = field(default_factory=list)
+    failures: dict[object, tuple[int, bytes]] = field(default_factory=dict)
+    responses: dict[tuple[str, ...], bytes] = field(default_factory=dict)
+
+    def __call__(self, argv, *, stdin=None):
+        argv_list = list(argv)
+        self.calls.append((argv_list, stdin))
+        returncode, stderr = self.failures.get(
+            tuple(argv_list),
+            self.failures.get(argv_list[0], (0, b"")),
+        )
+        stdout = self.responses.get(tuple(argv_list), b"")
+        return subprocess.CompletedProcess(
+            args=argv_list,
+            returncode=returncode,
+            stdout=stdout,
+            stderr=stderr,
+        )
 
 
 class DryRunToolExecutorTest(unittest.TestCase):
@@ -22,6 +47,449 @@ class DryRunToolExecutorTest(unittest.TestCase):
         self.assertEqual(
             result.message,
             "dry-run plan: open_brave_browser() -> open_tab(url='https://gmail.com')",
+        )
+
+
+class AppleScriptToolExecutorPlanTest(unittest.TestCase):
+    def test_tool_plan_runs_each_step_in_order(self):
+        runner = FakeRunner()
+        executor = AppleScriptToolExecutor(run_command=runner)
+
+        result = executor.execute(
+            Intent(
+                name="tool_plan",
+                slots={
+                    "steps": [
+                        {"tool": "open_app", "args": {"app": "Obsidian"}},
+                        {"tool": "open_obsidian_note", "args": {}},
+                    ]
+                },
+            )
+        )
+
+        self.assertTrue(result.ok)
+        self.assertEqual(result.message, "ran: open_app -> open_obsidian_note")
+        invoked = [argv[0] for argv, _ in runner.calls]
+        self.assertEqual(invoked, ["/usr/bin/open", "osascript"])
+
+    def test_tool_plan_aborts_on_step_failure(self):
+        runner = FakeRunner(failures={"pbcopy": (1, b"pbcopy: no clipboard")})
+        executor = AppleScriptToolExecutor(run_command=runner)
+
+        result = executor.execute(
+            Intent(
+                name="tool_plan",
+                slots={
+                    "steps": [
+                        {"tool": "open_app", "args": {"app": "Obsidian"}},
+                        {"tool": "dictate_append", "args": {"text": "more"}},
+                    ]
+                },
+            )
+        )
+
+        self.assertFalse(result.ok)
+        self.assertIn("plan aborted at dictate_append", result.message)
+        self.assertIn("ran: open_app", result.message)
+        invoked = [argv[0] for argv, _ in runner.calls]
+        self.assertEqual(invoked, ["/usr/bin/open", "pbcopy"])
+
+    def test_tool_plan_rejects_unknown_tool(self):
+        runner = FakeRunner()
+        executor = AppleScriptToolExecutor(run_command=runner)
+
+        result = executor.execute(
+            Intent(
+                name="tool_plan",
+                slots={"steps": [{"tool": "rm_rf_root", "args": {}}]},
+            )
+        )
+
+        self.assertFalse(result.ok)
+        self.assertIn("unknown tool: rm_rf_root", result.message)
+        self.assertEqual(runner.calls, [])
+
+
+class OpenObsidianNoteTest(unittest.TestCase):
+    def test_open_obsidian_note_without_text_runs_script_without_argv_text(self):
+        runner = FakeRunner()
+        executor = AppleScriptToolExecutor(run_command=runner)
+
+        result = executor.execute(
+            Intent(
+                name="tool_plan",
+                slots={"steps": [{"tool": "open_obsidian_note", "args": {}}]},
+            )
+        )
+
+        self.assertTrue(result.ok)
+        self.assertEqual(len(runner.calls), 1)
+        argv, stdin = runner.calls[0]
+        self.assertEqual(argv[0], "osascript")
+        self.assertEqual(argv[1], "-e")
+        self.assertEqual(len(argv), 3, msg=f"expected no trailing text argv, got {argv!r}")
+        self.assertIsNone(stdin)
+        self.assertIn('click menu item "New note"', argv[2])
+
+    def test_open_obsidian_note_with_text_passes_text_as_argv(self):
+        runner = FakeRunner()
+        executor = AppleScriptToolExecutor(run_command=runner)
+
+        result = executor.execute(
+            Intent(
+                name="tool_plan",
+                slots={
+                    "steps": [
+                        {"tool": "open_obsidian_note", "args": {"text": "hackathon notes"}}
+                    ]
+                },
+            )
+        )
+
+        self.assertTrue(result.ok)
+        argv, _ = runner.calls[0]
+        self.assertEqual(argv[-1], "hackathon notes")
+
+
+class DictateAppendTest(unittest.TestCase):
+    def test_dictate_append_copies_text_then_pastes(self):
+        runner = FakeRunner()
+        executor = AppleScriptToolExecutor(run_command=runner)
+
+        result = executor.execute(
+            Intent(
+                name="tool_plan",
+                slots={
+                    "steps": [{"tool": "dictate_append", "args": {"text": "second sentence."}}]
+                },
+            )
+        )
+
+        self.assertTrue(result.ok)
+        self.assertEqual(len(runner.calls), 2)
+        pbcopy_argv, pbcopy_stdin = runner.calls[0]
+        osa_argv, osa_stdin = runner.calls[1]
+        self.assertEqual(pbcopy_argv, ["pbcopy"])
+        self.assertEqual(pbcopy_stdin, b"second sentence.")
+        self.assertEqual(osa_argv[0], "osascript")
+        self.assertIn('keystroke "v" using command down', osa_argv[2])
+        self.assertIsNone(osa_stdin)
+
+
+class BrowserToolExecutorTest(unittest.TestCase):
+    def test_open_brave_and_gmail_plan_uses_macos_open(self):
+        runner = FakeRunner()
+        executor = AppleScriptToolExecutor(run_command=runner)
+
+        result = executor.execute(
+            Intent(
+                name="tool_plan",
+                slots={
+                    "steps": [
+                        {"tool": "open_brave_browser", "args": {}},
+                        {"tool": "open_gmail", "args": {}},
+                    ]
+                },
+            )
+        )
+
+        self.assertTrue(result.ok)
+        self.assertEqual(result.message, "ran: open_brave_browser -> open_gmail")
+        self.assertEqual(
+            [argv for argv, _ in runner.calls],
+            [
+                ["/usr/bin/open", "-a", "Brave Browser"],
+                ["/usr/bin/open", "-a", "Brave Browser", "https://mail.google.com"],
+            ],
+        )
+
+    def test_open_tab_rejects_non_http_urls(self):
+        runner = FakeRunner()
+        executor = AppleScriptToolExecutor(run_command=runner)
+
+        result = executor.execute(
+            Intent(
+                name="tool_plan",
+                slots={
+                    "steps": [
+                        {"tool": "open_tab", "args": {"url": "file:///etc/passwd"}},
+                    ]
+                },
+            )
+        )
+
+        self.assertFalse(result.ok)
+        self.assertIn("invalid url for open_tab", result.message)
+        self.assertEqual(runner.calls, [])
+
+    def test_open_tab_supports_optional_browser_alias(self):
+        runner = FakeRunner()
+        executor = AppleScriptToolExecutor(run_command=runner)
+
+        result = executor.execute(
+            Intent(
+                name="tool_plan",
+                slots={
+                    "steps": [
+                        {
+                            "tool": "open_tab",
+                            "args": {"url": "https://example.com", "browser": "brave"},
+                        },
+                    ]
+                },
+            )
+        )
+
+        self.assertTrue(result.ok)
+        argv, _ = runner.calls[0]
+        self.assertEqual(argv, ["/usr/bin/open", "-a", "Brave Browser", "https://example.com"])
+
+    def test_bad_required_args_return_clean_failure(self):
+        runner = FakeRunner()
+        executor = AppleScriptToolExecutor(run_command=runner)
+
+        result = executor.execute(
+            Intent(
+                name="tool_plan",
+                slots={"steps": [{"tool": "type_text", "args": {}}]},
+            )
+        )
+
+        self.assertFalse(result.ok)
+        self.assertIn("bad args for type_text", result.message)
+        self.assertEqual(runner.calls, [])
+
+
+class PeekabooToolExecutorTest(unittest.TestCase):
+    def test_open_brave_and_gmail_plan_uses_peekaboo(self):
+        runner = FakeRunner()
+        executor = PeekabooToolExecutor(run_command=runner)
+
+        result = executor.execute(
+            Intent(
+                name="tool_plan",
+                slots={
+                    "steps": [
+                        {"tool": "open_brave_browser", "args": {}},
+                        {"tool": "open_gmail", "args": {}},
+                    ]
+                },
+            )
+        )
+
+        self.assertTrue(result.ok)
+        self.assertEqual(result.message, "ran: open_brave_browser -> open_gmail")
+        self.assertEqual(
+            [argv for argv, _ in runner.calls],
+            [
+                [
+                    "peekaboo",
+                    "app",
+                    "launch",
+                    "Brave Browser",
+                    "--wait-until-ready",
+                    "--json",
+                ],
+                [
+                    "peekaboo",
+                    "open",
+                    "https://mail.google.com",
+                    "--wait-until-ready",
+                    "--json",
+                    "--app",
+                    "Brave Browser",
+                ],
+            ],
+        )
+
+    def test_open_tab_rejects_non_http_urls(self):
+        runner = FakeRunner()
+        executor = PeekabooToolExecutor(run_command=runner)
+
+        result = executor.execute(
+            Intent(
+                name="tool_plan",
+                slots={"steps": [{"tool": "open_tab", "args": {"url": "file:///tmp/a"}}]},
+            )
+        )
+
+        self.assertFalse(result.ok)
+        self.assertIn("invalid url for open_tab", result.message)
+        self.assertEqual(runner.calls, [])
+
+    def test_click_ui_supports_observed_element_id_and_snapshot(self):
+        runner = FakeRunner()
+        executor = PeekabooToolExecutor(run_command=runner)
+
+        result = executor.execute(
+            Intent(
+                name="tool_plan",
+                slots={
+                    "steps": [
+                        {
+                            "tool": "click_ui",
+                            "args": {
+                                "element_id": "menuitem_106",
+                                "snapshot": "snap-1",
+                                "app": "brave",
+                            },
+                        }
+                    ]
+                },
+            )
+        )
+
+        self.assertTrue(result.ok)
+        argv, _ = runner.calls[0]
+        self.assertEqual(
+            argv,
+            [
+                "peekaboo",
+                "click",
+                "--on",
+                "menuitem_106",
+                "--app",
+                "Brave Browser",
+                "--snapshot",
+                "snap-1",
+                "--foreground",
+                "--json",
+            ],
+        )
+
+    def test_click_ui_retries_by_target_when_snapshot_is_stale(self):
+        stale = (
+            b'{"success":false,"error":{"code":"SNAPSHOT_STALE",'
+            b'"message":"Snapshot is stale"}}'
+        )
+        first_click = (
+            "peekaboo",
+            "click",
+            "--on",
+            "elem_6",
+            "--app",
+            "Brave Browser",
+            "--snapshot",
+            "snap-1",
+            "--foreground",
+            "--json",
+        )
+        runner = FakeRunner(failures={first_click: (1, stale)})
+        executor = PeekabooToolExecutor(run_command=runner)
+
+        result = executor.execute(
+            Intent(
+                name="tool_plan",
+                slots={
+                    "steps": [
+                        {
+                            "tool": "click_ui",
+                            "args": {
+                                "target": "New tab",
+                                "element_id": "elem_6",
+                                "snapshot": "snap-1",
+                                "app": "brave",
+                            },
+                        }
+                    ]
+                },
+            )
+        )
+
+        self.assertTrue(result.ok)
+        self.assertEqual(
+            [argv for argv, _ in runner.calls],
+            [
+                list(first_click),
+                [
+                    "peekaboo",
+                    "click",
+                    "New tab",
+                    "--app",
+                    "Brave Browser",
+                    "--foreground",
+                    "--json",
+                ],
+            ],
+        )
+
+    def test_observe_screen_summarizes_peekaboo_json_for_context(self):
+        command = ("peekaboo", "see", "--json", "--app", "Brave Browser")
+        runner = FakeRunner(
+            responses={
+                command: (
+                    b'{"snapshot_id":"snap-1","elements":[{"id":"B1","label":"New tab"},'
+                    b'{"id":"T1","title":"Address and search bar"}]}'
+                )
+            }
+        )
+        executor = PeekabooToolExecutor(run_command=runner)
+
+        result = executor.execute(
+            Intent(
+                name="tool_plan",
+                slots={"steps": [{"tool": "observe_screen", "args": {"app": "brave"}}]},
+            )
+        )
+
+        self.assertTrue(result.ok)
+        payload = json.loads(result.message)
+        self.assertEqual(payload["snapshot"], "snap-1")
+        self.assertEqual(payload["elements"][0]["id"], "B1")
+        direct = executor.execute(Intent(name="observe_screen", slots={"app": "brave"}))
+        self.assertTrue(direct.ok)
+        payload = json.loads(direct.message)
+        self.assertEqual(payload["type"], "peekaboo_observation")
+        self.assertEqual(payload["snapshot"], "snap-1")
+        self.assertEqual(
+            [element["label"] for element in payload["elements"]],
+            ["New tab", "Address and search bar"],
+        )
+
+    def test_observe_screen_launches_app_and_retries_when_window_is_missing(self):
+        observe = ("peekaboo", "see", "--json", "--app", "Brave Browser")
+        window_missing = (
+            b'{"success":false,"error":{"code":"WINDOW_NOT_FOUND",'
+            b'"message":"App is running but has no windows"}}'
+        )
+        runner = FakeRunner(
+            failures={observe: (1, window_missing)},
+            responses={observe: b'{"snapshot_id":"snap-2","elements":[{"id":"B1","label":"New tab"}]}'},
+        )
+
+        class OnceFailRunner(FakeRunner):
+            def __call__(self, argv, *, stdin=None):
+                argv_list = list(argv)
+                if tuple(argv_list) == observe and not any(call[0] == argv_list for call in self.calls):
+                    self.calls.append((argv_list, stdin))
+                    return subprocess.CompletedProcess(
+                        args=argv_list,
+                        returncode=1,
+                        stdout=b"",
+                        stderr=window_missing,
+                    )
+                return super().__call__(argv, stdin=stdin)
+
+        runner = OnceFailRunner(responses=runner.responses)
+        executor = PeekabooToolExecutor(run_command=runner)
+
+        result = executor.execute(Intent(name="observe_screen", slots={"app": "brave"}))
+
+        self.assertTrue(result.ok)
+        self.assertEqual(
+            [argv for argv, _ in runner.calls],
+            [
+                ["peekaboo", "see", "--json", "--app", "Brave Browser"],
+                [
+                    "peekaboo",
+                    "app",
+                    "launch",
+                    "Brave Browser",
+                    "--wait-until-ready",
+                    "--json",
+                ],
+                ["peekaboo", "see", "--json", "--app", "Brave Browser"],
+            ],
         )
 
 

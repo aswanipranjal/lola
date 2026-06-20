@@ -1,7 +1,14 @@
+import json
 import unittest
 
 from lola.events import SpeechSegment
-from lola.intent import IntentParser, OllamaIntentConfig, OllamaIntentError, OllamaIntentParser
+from lola.intent import (
+    IntentParser,
+    OllamaIntentConfig,
+    OllamaIntentError,
+    OllamaIntentParser,
+    _ollama_system_prompt,
+)
 
 
 class IntentParserTest(unittest.TestCase):
@@ -105,15 +112,17 @@ class OllamaIntentParserTest(unittest.TestCase):
             ],
         )
 
-    def test_falls_back_to_rule_parser_when_ollama_fails(self):
+    def test_ollama_failure_returns_unknown_even_with_wake_word(self):
         parser = FakeOllamaIntentParser(OllamaIntentError("server unavailable"))
 
         intent = parser.parse(SpeechSegment("lola open safari"))
 
         self.assertIsNotNone(intent)
         assert intent is not None
-        self.assertEqual(intent.name, "open_app")
-        self.assertEqual(intent.slots["app"], "Safari")
+        self.assertEqual(intent.name, "unknown")
+        self.assertEqual(intent.slots["text"], "open safari")
+        self.assertEqual(intent.slots["reason"], "ollama_intent_unavailable")
+        self.assertEqual(intent.slots["error"], "server unavailable")
 
     def test_unprefixed_ollama_failure_returns_unknown(self):
         parser = FakeOllamaIntentParser(OllamaIntentError("server unavailable"))
@@ -127,7 +136,7 @@ class OllamaIntentParserTest(unittest.TestCase):
         self.assertEqual(intent.slots["reason"], "ollama_intent_unavailable")
         self.assertEqual(intent.slots["error"], "server unavailable")
 
-    def test_rejects_disallowed_tools_and_falls_back(self):
+    def test_rejects_disallowed_tools_as_unknown(self):
         parser = FakeOllamaIntentParser(
             {
                 "should_act": True,
@@ -144,6 +153,31 @@ class OllamaIntentParserTest(unittest.TestCase):
         self.assertIsNotNone(intent)
         assert intent is not None
         self.assertEqual(intent.name, "unknown")
+
+    def test_user_prompt_includes_context_snapshot(self):
+        parser = FakeOllamaIntentParser(
+            {
+                "should_act": False,
+                "confidence": 0.2,
+                "intent": "unknown",
+                "steps": [],
+                "needs_confirmation": False,
+                "clarifying_question": None,
+            }
+        )
+        parser.set_context({"recent_transcripts": ["open brave"]})
+
+        payload = json.loads(parser._build_user_prompt("now open gmail"))
+
+        self.assertEqual(payload["user_transcript"], "now open gmail")
+        self.assertEqual(payload["current_context"]["recent_transcripts"], ["open brave"])
+
+    def test_system_prompt_tells_planner_to_continue_app_tasks(self):
+        prompt = _ollama_system_prompt(("open_app", "observe_screen", "click_ui", "type_text", "press_hotkey"))
+
+        self.assertIn("playing a song in Spotify", prompt)
+        self.assertIn("Set should_act=false only after", prompt)
+        self.assertIn("full active_request is complete", prompt)
 
 
 class FakeOllamaIntentParser(OllamaIntentParser):

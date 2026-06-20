@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
+from .agent_runtime import AgentRuntime
 from .asr import ASRBackend
 from .events import Intent, SpeechSegment, ToolResult
 from .intent import IntentParserBackend
@@ -19,10 +20,16 @@ class VoiceAgent:
         asr: ASRBackend,
         parser: IntentParserBackend,
         tools: ToolExecutor,
+        agent_max_steps: int = 1,
         log: LogFn = print,
     ) -> None:
         self._asr = asr
-        self._orchestrator = IntentToolOrchestrator(parser=parser, tools=tools, log=log)
+        self._orchestrator = IntentToolOrchestrator(
+            planner=parser,
+            tools=tools,
+            max_steps=agent_max_steps,
+            log=log,
+        )
         self._log = log
 
     def run(self) -> None:
@@ -41,42 +48,36 @@ class VoiceAgent:
 
 
 class IntentToolOrchestrator:
-    """Shared transcript -> intent -> tool bridge for all runtimes."""
+    """Compatibility wrapper around the bounded agent runtime."""
 
     def __init__(
         self,
-        parser: IntentParserBackend,
+        *,
+        parser: IntentParserBackend | None = None,
+        planner: IntentParserBackend | None = None,
         tools: ToolExecutor,
+        max_steps: int = 1,
         log: LogFn = print,
     ) -> None:
-        self._parser = parser
-        self._tools = tools
-        self._log = log
+        active_planner = planner or parser
+        if active_planner is None:
+            raise ValueError("IntentToolOrchestrator requires a planner")
+        self._runtime = AgentRuntime(
+            planner=active_planner,
+            tools=tools,
+            max_steps=max_steps,
+            log=log,
+        )
+
+    @property
+    def runtime(self) -> AgentRuntime:
+        return self._runtime
 
     def handle_text(self, text: str, *, language: str | None = None) -> ToolResult | None:
-        return self.handle_segment(SpeechSegment(text=text, language=language, final=True))
+        return self._runtime.handle_text(text, language=language)
 
     def handle_segment(self, segment: SpeechSegment) -> ToolResult | None:
-        intent = self._parser.parse(segment)
-        if intent is None:
-            self._log(f"ignored: {segment.text}")
-            return None
-        return self.handle_intent(intent)
+        return self._runtime.handle_segment(segment)
 
     def handle_intent(self, intent: Intent) -> ToolResult:
-        if intent.name == "unknown":
-            if intent.slots.get("reason") == "ollama_intent_unavailable":
-                return ToolResult(
-                    ok=False,
-                    message=(
-                        "intent unavailable: Ollama did not parse the command "
-                        f"({intent.slots.get('error', 'unknown error')})"
-                    ),
-                    intent=intent,
-                )
-            return ToolResult(
-                ok=False,
-                message=f"unrecognized command: {intent.slots.get('text', intent.raw_text)}",
-                intent=intent,
-            )
-        return self._tools.execute(intent)
+        return self._runtime.handle_intent(intent)

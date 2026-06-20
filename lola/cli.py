@@ -20,9 +20,9 @@ from .asr import (
     print_input_devices,
     probe_microphone,
 )
-from .intent import IntentParser, OllamaIntentConfig, OllamaIntentParser
+from .intent import OllamaIntentConfig, OllamaIntentParser
 from .pipeline import VoiceAgent
-from .tools import AppleScriptToolExecutor, DryRunToolExecutor
+from .tools import AppleScriptToolExecutor, DryRunToolExecutor, PeekabooToolExecutor
 
 
 def main() -> None:
@@ -34,19 +34,25 @@ def main() -> None:
         probe_microphone(build_microphone_config(args), seconds=args.mic_probe)
         return
 
-    tools = AppleScriptToolExecutor() if args.tools == "applescript" else DryRunToolExecutor()
+    tools = build_tool_executor(args)
     agent = VoiceAgent(
         asr=build_asr(args),
         parser=build_intent_parser(args),
         tools=tools,
+        agent_max_steps=args.agent_max_steps,
     )
     agent.run()
 
 
+def build_tool_executor(args: argparse.Namespace):
+    if args.tools == "applescript":
+        return AppleScriptToolExecutor()
+    if args.tools == "peekaboo":
+        return PeekabooToolExecutor()
+    return DryRunToolExecutor()
+
+
 def build_intent_parser(args: argparse.Namespace):
-    fallback = IntentParser()
-    if args.intent_provider == "rule":
-        return fallback
     return OllamaIntentParser(
         config=OllamaIntentConfig(
             model=args.ollama_model,
@@ -54,7 +60,6 @@ def build_intent_parser(args: argparse.Namespace):
             timeout_seconds=args.ollama_timeout,
             require_wake_word=args.intent_require_wake,
         ),
-        fallback=fallback,
         log=print if args.debug_intent else None,
     )
 
@@ -161,9 +166,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--tools",
-        choices=("dry-run", "applescript"),
+        choices=("dry-run", "applescript", "peekaboo"),
         default="dry-run",
         help="Tool execution backend.",
+    )
+    parser.add_argument(
+        "--agent-max-steps",
+        type=int,
+        default=1,
+        help="Maximum observe-act planner iterations per transcript.",
     )
     parser.add_argument(
         "--mock-transcript",
@@ -187,9 +198,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--intent-provider",
-        choices=("rule", "ollama"),
+        choices=("ollama",),
         default="ollama",
-        help="Intent recognition backend.",
+        help="Intent recognition backend. Rule-based tool calling is disabled.",
     )
     parser.add_argument(
         "--intent-require-wake",
@@ -209,13 +220,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--ollama-timeout",
         type=float,
-        default=8.0,
-        help="Seconds to wait for an Ollama intent response before falling back.",
+        default=30.0,
+        help="Seconds to wait for an Ollama intent response before reporting unknown command.",
     )
     parser.add_argument(
         "--debug-intent",
         action="store_true",
-        help="Print intent parser fallback/debug messages.",
+        help="Print intent parser debug messages.",
     )
     parser.add_argument(
         "--asr-provider",

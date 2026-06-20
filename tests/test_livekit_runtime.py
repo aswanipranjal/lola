@@ -1,11 +1,13 @@
 import unittest
 from dataclasses import dataclass
+from unittest.mock import patch
 
 import numpy as np
 
 from lola.livekit_runtime import (
     LiveKitRuntimeConfig,
     _frame_to_mono_samples,
+    _observed_sounddevice_blocks,
     parse_args,
 )
 
@@ -72,12 +74,53 @@ class LiveKitRuntimeConfigTest(unittest.TestCase):
         self.assertEqual(len(samples), 1)
         self.assertAlmostEqual(samples[0], 0.25, places=5)
 
+    def test_observed_sounddevice_blocks_prints_audio_detection(self):
+        config = LiveKitRuntimeConfig()
+        with (
+            patch("lola.livekit_runtime._sounddevice_blocks", return_value=iter([[0.0], [0.02]])),
+            patch("lola.livekit_runtime.time.monotonic", side_effect=[0.0, 0.1]),
+            patch("builtins.print") as mock_print,
+        ):
+            blocks = list(_observed_sounddevice_blocks(_config_to_mic(config), debug_audio=False))
+
+        self.assertEqual(blocks, [[0.0], [0.02]])
+        self.assertEqual(
+            [call.args[0] for call in mock_print.call_args_list],
+            [
+                "livekit: mic stream active rms=0.00000",
+                "livekit: audio detected rms=0.02000",
+            ],
+        )
+
 
 @dataclass(frozen=True)
 class FakeAudioFrame:
     data: bytes
     sample_rate: int
     num_channels: int
+
+
+def _config_to_mic(config: LiveKitRuntimeConfig):
+    from lola.asr import MicrophoneConfig
+
+    return MicrophoneConfig(
+        sample_rate=config.sample_rate,
+        block_ms=30,
+        start_threshold=config.start_threshold,
+        stop_threshold=config.stop_threshold,
+        silence_ms=config.silence_ms,
+        min_speech_ms=config.min_speech_ms,
+        max_utterance_ms=config.max_utterance_ms,
+        device=config.device,
+        debug_audio=config.debug_audio,
+        vad_mode=config.vad_mode,
+        noise_multiplier=config.noise_multiplier,
+        noise_update_alpha=config.noise_update_alpha,
+        denoise_mode=config.denoise_mode,
+        denoise_strength=config.denoise_strength,
+        denoise_min_gain=config.denoise_min_gain,
+        noise_profile_ms=config.noise_profile_ms,
+    )
 
 
 if __name__ == "__main__":

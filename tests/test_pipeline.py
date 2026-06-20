@@ -47,10 +47,7 @@ class VoiceAgentTest(unittest.TestCase):
         )
 
         self.assertFalse(result.ok)
-        self.assertEqual(
-            result.message,
-            "intent unavailable: Ollama did not parse the command (connection refused)",
-        )
+        self.assertEqual(result.message, "unknown command")
 
 
 class IntentToolOrchestratorTest(unittest.TestCase):

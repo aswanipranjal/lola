@@ -14,12 +14,14 @@ from .asr import (
     FasterWhisperConfig,
     FasterWhisperTranscriber,
     MicrophoneConfig,
+    MicrophoneASR,
     UtteranceSegmenter,
     build_audio_preprocessor,
+    rms,
     _sounddevice_blocks,
 )
 from .events import AudioUtterance
-from .intent import IntentParser, OllamaIntentConfig, OllamaIntentParser
+from .intent import OllamaIntentConfig, OllamaIntentParser
 from .pipeline import IntentToolOrchestrator, LogFn, VoiceAgent
 from .tools import DryRunToolExecutor
 
@@ -73,7 +75,6 @@ def build_livekit_parser(
     config: LiveKitRuntimeConfig,
     log: LogFn = print,
 ) -> OllamaIntentParser:
-    fallback = IntentParser()
     return OllamaIntentParser(
         config=OllamaIntentConfig(
             model=config.ollama_model,
@@ -81,7 +82,6 @@ def build_livekit_parser(
             timeout_seconds=config.ollama_timeout,
             require_wake_word=config.require_wake_word,
         ),
-        fallback=fallback,
         log=log if config.debug_intent else None,
     )
 
@@ -185,7 +185,7 @@ def parse_args(argv: list[str] | None = None) -> tuple[LiveKitRuntimeConfig, lis
     parser.add_argument(
         "--debug-intent",
         action="store_true",
-        help="Print intent parser fallback/debug messages.",
+        help="Print intent parser debug messages.",
     )
 
     args, livekit_args = parser.parse_known_args(argv)
@@ -274,7 +274,11 @@ def run_local_mic_runtime(config: LiveKitRuntimeConfig) -> None:
             language=config.language,
         )
     )
-    asr = MicrophoneASR(transcriber=transcriber, config=mic_config)
+    asr = MicrophoneASR(
+        transcriber=transcriber,
+        config=mic_config,
+        audio_blocks=lambda: _observed_sounddevice_blocks(mic_config, config.debug_audio),
+    )
     parser = build_livekit_parser(config, log=print)
     agent = VoiceAgent(asr=asr, parser=parser, tools=DryRunToolExecutor(), log=print)
     print(
@@ -282,6 +286,37 @@ def run_local_mic_runtime(config: LiveKitRuntimeConfig) -> None:
         "intent recognition and dry-run tool plans"
     )
     agent.run()
+
+
+def _observed_sounddevice_blocks(
+    config: MicrophoneConfig,
+    debug_audio: bool,
+):
+    stream_seen = False
+    last_detection_log = 0.0
+    last_level_log = 0.0
+    in_audio = False
+    for block in _sounddevice_blocks(config):
+        level = rms(block)
+        now = time.monotonic()
+
+        if not stream_seen:
+            print(f"livekit: mic stream active rms={level:.5f}")
+            stream_seen = True
+
+        detected = level >= 0.001
+        if detected and (not in_audio or now - last_detection_log >= 0.5):
+            print(f"livekit: audio detected rms={level:.5f}")
+            last_detection_log = now
+        in_audio = detected
+
+        if debug_audio and now - last_level_log >= 0.5:
+            print(
+                f"livekit: mic block rms={level:.5f} "
+                f"threshold={config.start_threshold:.5f}/{config.stop_threshold:.5f}"
+            )
+            last_level_log = now
+        yield block
 
 
 async def _run_room_agent(
@@ -371,68 +406,6 @@ async def _consume_audio_track(
         on_final_text=on_final_text,
         log=log,
     )
-
-
-async def _consume_local_microphone(
-    *,
-    config: LiveKitRuntimeConfig,
-    on_interruption: Callable[[], Awaitable[None]],
-    on_final_text: Callable[[str], Awaitable[None]],
-    log: LogFn,
-) -> None:
-    mic_config = MicrophoneConfig(
-        sample_rate=config.sample_rate,
-        block_ms=30,
-        start_threshold=config.start_threshold,
-        stop_threshold=config.stop_threshold,
-        silence_ms=config.silence_ms,
-        min_speech_ms=config.min_speech_ms,
-        max_utterance_ms=config.max_utterance_ms,
-        device=config.device,
-        debug_audio=config.debug_audio,
-        vad_mode=config.vad_mode,
-        noise_multiplier=config.noise_multiplier,
-        noise_update_alpha=config.noise_update_alpha,
-        denoise_mode=config.denoise_mode,
-        denoise_strength=config.denoise_strength,
-        denoise_min_gain=config.denoise_min_gain,
-        noise_profile_ms=config.noise_profile_ms,
-    )
-    segmenter = UtteranceSegmenter(
-        mic_config,
-        preprocessor=build_audio_preprocessor(mic_config),
-    )
-    transcriber = FasterWhisperTranscriber(
-        FasterWhisperConfig(
-            model_size=config.model,
-            device=config.model_device,
-            compute_type=config.compute_type,
-            beam_size=config.beam_size,
-            language=config.language,
-        )
-    )
-
-    async def transcribe_utterance(utterance: AudioUtterance) -> None:
-        if config.debug_audio:
-            log(f"livekit: local ASR transcribing {utterance.duration_seconds:.2f}s")
-        started = time.perf_counter()
-        segment = await asyncio.to_thread(transcriber.transcribe, utterance)
-        elapsed = time.perf_counter() - started
-        if segment is None:
-            if config.debug_audio:
-                log(f"livekit: local ASR no transcript elapsed={elapsed:.2f}s")
-            return
-        log(f"livekit: final text={segment.text!r} elapsed={elapsed:.2f}s")
-        await on_final_text(segment.text)
-
-    for block in _sounddevice_blocks(mic_config):
-        was_recording = segmenter.is_recording
-        utterance = segmenter.accept(block)
-        if not was_recording and segmenter.is_recording:
-            await on_interruption()
-            log("livekit: speech started")
-        if utterance is not None:
-            await transcribe_utterance(utterance)
 
 
 async def _consume_audio_track_with_livekit_inference(

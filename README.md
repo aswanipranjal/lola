@@ -116,13 +116,12 @@ uv run lola --input mic --asr-provider moonshine --intent-provider ollama \
 The Ollama parser calls the local Ollama HTTP API at `http://localhost:11434`
 by default. It returns a validated `tool_plan` intent containing an allowlisted
 sequence such as `open_brave_browser -> open_gmail`. Real tool execution for
-plans is intentionally not wired yet; use dry-run output to evaluate whether
-the model is choosing sensible actions from noisy ASR transcripts. By default,
+plans can run through dry-run output or the macOS tool executor. By default,
 Ollama intent parsing does not require the wake prefix, so final ASR text such
 as `Can you open Brave browser?` can be parsed while we improve wake/audio
 reliability. Add `--intent-require-wake` to restore strict wake gating. If
-Ollama is unavailable or returns an invalid plan, Lola falls back to the rule
-parser.
+Ollama is unavailable or returns an invalid plan, Lola reports `unknown command`
+and does not run a rule-based fallback.
 
 Make sure Ollama is running before using the default intent provider:
 
@@ -222,9 +221,9 @@ Provider-specific implications:
   failed because its extension expected `libonnxruntime.1.24.4.dylib` while the
   environment had a different ONNX Runtime dylib. Fix the Sherpa runtime/wheel
   before running the real provider locally.
-- Wake behavior is controlled by the intent provider. The default Ollama path
-  can parse unprefixed final ASR text; the rule parser and
-  `--intent-require-wake` require commands like `hey lola open safari`.
+- Wake behavior is controlled by the Ollama intent provider. By default it can
+  parse unprefixed final ASR text; `--intent-require-wake` requires commands
+  like `hey lola open safari`.
 
 If the mic appears silent, list input devices and run a short level probe:
 
@@ -279,31 +278,49 @@ AppleScript can activate apps and paste text. UI clicking still needs a target
 resolver, which is where Talon, accessibility APIs, or screenshot-based
 inspection should plug in next.
 
-## Intent Providers
+## Intent Provider
 
-Lola currently supports two intent recognition paths:
+Lola currently exposes one active intent recognition path:
 
 | Provider | Command flag | Behavior |
 | --- | --- | --- |
-| Rule parser | `--intent-provider rule` | Fast deterministic wake-word parser for simple commands like `lola open safari` and `lola type hello`. |
-| Ollama parser | `--intent-provider ollama` | Default. Sends the command text to a local Ollama model and asks for structured JSON matching Lola's tool-plan schema. |
+| Ollama parser | `--intent-provider ollama` | Default. Sends the command text to a local Ollama model and asks for structured JSON matching Lola's tool-plan schema. If the model does not produce a valid plan, Lola prints `unknown command`. |
 
 Useful Ollama flags:
 
 ```bash
 --ollama-model llama3.2:3b
 --ollama-host http://localhost:11434
---ollama-timeout 8
+--ollama-timeout 30
 --intent-require-wake
 --debug-intent
 ```
 
-The current tool-plan allowlist is `open_app`, `open_brave_browser`,
-`open_tab`, `open_gmail`, `click`, and `type_text`. The parser validates model
-output before returning an intent, so hallucinated tools are rejected instead of
-being executed.
+The current tool-plan allowlist is defined in `lola/tool_registry.py` and
+includes `open_app`, `open_brave_browser`, `open_tab`, `open_gmail`,
+`open_obsidian_note`, `dictate_append`, `type_text`, `observe_screen`,
+`click_ui`, `press_hotkey`, and legacy `click`. The planner validates model
+output before returning an intent, so hallucinated tools are rejected instead
+of being executed.
+
+For local 14B planner models such as `qwen2.5:14b`, keep the timeout around
+30 seconds. Shorter values can make valid commands appear as `unknown command`
+because the local model has not finished producing structured JSON.
 
 ## Proposed Architecture
+
+The current scaffold is:
+
+```text
+ASR transcript
+-> AgentRuntime
+-> Ollama planner with recent context + safe tool registry
+-> structured tool_plan
+-> ToolExecutor
+-> ToolResult recorded back into AgentContext
+```
+
+See `docs/agent-runtime.md` for the current runtime scaffold and next steps.
 
 The durable shape should stay modular:
 
@@ -311,8 +328,8 @@ The durable shape should stay modular:
 - VAD: local voice activity detection to avoid constant ASR work.
 - ASR: multilingual local transcription backend.
 - Wake/command gate: decides whether a segment is meant for the agent.
-- Intent parser: maps text to structured actions.
-- Planner: handles multi-step tasks and asks for confirmation when needed.
+- Planner: maps transcript + context to bounded structured tool plans.
+- Agent runtime: stores recent transcripts/results and coordinates execution.
 - Tool executor: AppleScript, Talon, shell, browser, or app-specific APIs.
 - Safety ledger: logs every recognized command and tool invocation locally.
 
@@ -346,7 +363,8 @@ before revisiting multilingual ASR.
    compare whether neural VAD reduces false starts in noisy-room tests.
 4. Benchmark Sherpa vs Moonshine vs faster-whisper on the same English command
    set, including noisy-room samples.
-5. Once intent plans are stable, execute simple browser plans such as
-   `open_brave_browser -> open_tab -> open_gmail`.
-6. Later: add speaker verification or target-speaker gating so nearby human
+5. Add one or two high-value runtime tools such as `search_web(query)` and
+   `observe_context()`; keep the registry bounded.
+6. Add confirmation handling for `needs_confirmation=true`.
+7. Later: add speaker verification or target-speaker gating so nearby human
    speech is less likely to trigger commands.

@@ -8,9 +8,10 @@ import string
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import Any, Mapping, Protocol
 
 from .events import Intent, SpeechSegment
+from .tool_registry import DEFAULT_TOOL_REGISTRY
 
 
 DEFAULT_WAKE_WORDS = (
@@ -20,14 +21,7 @@ DEFAULT_WAKE_WORDS = (
     "लोला",
 )
 
-DEFAULT_OLLAMA_TOOLS = (
-    "open_app",
-    "open_brave_browser",
-    "open_tab",
-    "open_gmail",
-    "click",
-    "type_text",
-)
+DEFAULT_OLLAMA_TOOLS = DEFAULT_TOOL_REGISTRY.names
 
 
 class IntentParserBackend(Protocol):
@@ -39,7 +33,7 @@ class IntentParserBackend(Protocol):
 class OllamaIntentConfig:
     model: str = "llama3.2:3b"
     host: str = "http://localhost:11434"
-    timeout_seconds: float = 8.0
+    timeout_seconds: float = 30.0
     tools: tuple[str, ...] = DEFAULT_OLLAMA_TOOLS
     temperature: float = 0.0
     require_wake_word: bool = False
@@ -102,20 +96,18 @@ class OllamaIntentParser:
         self,
         config: OllamaIntentConfig | None = None,
         wake_words: tuple[str, ...] = DEFAULT_WAKE_WORDS,
-        fallback: IntentParserBackend | None = None,
         log=None,
     ) -> None:
         self._config = config or OllamaIntentConfig()
         self._wake_words = tuple(word.casefold() for word in wake_words)
-        self._fallback = fallback or IntentParser(wake_words)
         self._log = log
+        self._context: Mapping[str, Any] = {}
 
     def parse(self, segment: SpeechSegment) -> Intent | None:
         if not segment.final:
             return None
 
         command = _strip_wake_word(segment.text, self._wake_words)
-        has_wake_word = command is not None
         if command is None:
             if self._config.require_wake_word:
                 return None
@@ -125,14 +117,10 @@ class OllamaIntentParser:
 
         try:
             plan = self._request_plan(command)
+            self._log_debug(f"ollama plan: {plan}")
             return self._intent_from_plan(plan, raw_text=segment.text)
         except (OllamaIntentError, OSError, TimeoutError, ValueError) as exc:
-            self._log_debug(f"ollama intent fallback: {exc}")
-            fallback_intent = self._fallback.parse(segment)
-            if fallback_intent is not None:
-                return fallback_intent
-            if has_wake_word or self._config.require_wake_word:
-                return None
+            self._log_debug(f"ollama intent unknown: {exc}")
             return Intent(
                 name="unknown",
                 slots={
@@ -148,7 +136,7 @@ class OllamaIntentParser:
             "model": self._config.model,
             "messages": [
                 {"role": "system", "content": _ollama_system_prompt(self._config.tools)},
-                {"role": "user", "content": command},
+                {"role": "user", "content": self._build_user_prompt(command)},
             ],
             "stream": False,
             "format": _ollama_plan_schema(self._config.tools),
@@ -200,6 +188,18 @@ class OllamaIntentParser:
         if self._log is not None:
             self._log(message)
 
+    def set_context(self, context: Mapping[str, Any]) -> None:
+        self._context = context
+
+    def _build_user_prompt(self, command: str) -> str:
+        return json.dumps(
+            {
+                "current_context": self._context,
+                "user_transcript": command,
+            },
+            ensure_ascii=True,
+        )
+
 
 class OllamaIntentError(RuntimeError):
     pass
@@ -249,15 +249,28 @@ def _title_app(app: str) -> str:
 
 
 def _ollama_system_prompt(tools: tuple[str, ...]) -> str:
-    tool_list = ", ".join(tools)
+    tool_list = DEFAULT_TOOL_REGISTRY.prompt_block(tools)
     return (
-        "You are Lola's local intent recognition engine. Convert the user's "
-        "voice command into a small tool plan. Return only JSON matching the "
-        "provided schema. Use only these tool names: "
-        f"{tool_list}. Prefer a short deterministic plan. For Gmail in Brave, "
-        "use open_brave_browser then open_gmail. If the command is ambiguous, "
-        "set needs_confirmation or clarifying_question instead of inventing "
-        "details. Do not include tools outside the allowlist."
+        "You are Lola's local planner for a voice computer-use agent. Convert "
+        "the current user transcript into a small tool plan using the current "
+        "context only when it is relevant. Return only JSON matching the "
+        "provided schema. You may use only these tools:\n"
+        f"{tool_list}\n"
+        "Choose only tools needed for the user's explicit request. Do not add "
+        "extra destination tools just because an app was opened recently. If "
+        "the command is ambiguous or not actionable, set should_act=false or "
+        "needs_confirmation=true instead of inventing details. When "
+        "current_context.agent_loop is present, return only the next single "
+        "tool step. For UI tasks, use observe_screen before clicking unknown "
+        "targets, then prefer click_ui with an element_id and snapshot from the "
+        "latest peekaboo_observation. Opening or focusing an app is not complete "
+        "when the user also asked to click, play, search, type, select, or operate "
+        "inside that app. In that case, if there is no recent peekaboo_observation, "
+        "choose observe_screen next. For requests like playing a song in Spotify, "
+        "continue after opening the app: observe the screen, find search or a useful "
+        "shortcut, enter the requested song, then choose the visible play/result "
+        "target. Set should_act=false only after recent tool results show the full "
+        "active_request is complete. Do not include tools outside the allowlist."
     )
 
 
