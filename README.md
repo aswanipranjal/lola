@@ -124,7 +124,7 @@ new `lola-livekit` entrypoint adds a LiveKit worker path for the runtime we
 want longer term:
 
 ```text
-LiveKit room audio -> local STT -> Ollama intent plan -> dry-run tools
+local microphone -> local STT -> Ollama intent plan -> dry-run tools
 ```
 
 Install/sync dependencies:
@@ -133,17 +133,17 @@ Install/sync dependencies:
 uv sync
 ```
 
-Run against LiveKit Agents console mode:
+Run the local-microphone LiveKit runtime:
 
 ```bash
-uv run lola-livekit --ollama-model qwen2.5:14b console
+uv run lola-livekit --ollama-model qwen2.5:14b
 ```
 
 Run as a worker for a local LiveKit server:
 
 ```bash
 livekit-server --dev
-uv run lola-livekit --ollama-model qwen2.5:14b dev
+uv run lola-livekit --audio-source livekit-room --ollama-model qwen2.5:14b dev
 ```
 
 Useful LiveKit flags:
@@ -151,6 +151,7 @@ Useful LiveKit flags:
 ```bash
 --agent-name lola
 --language en
+--audio-source local-mic
 --stt-provider local-faster-whisper
 --model base
 --model-device cpu
@@ -161,13 +162,14 @@ Useful LiveKit flags:
 --debug-intent
 ```
 
-The LiveKit worker subscribes to audio tracks, runs local VAD and
-faster-whisper by default, sends final text through the same
+The LiveKit runtime listens to the local microphone by default, runs local VAD
+and faster-whisper, sends final text through the same
 `OllamaIntentParser`, and runs validated plans through `DryRunToolExecutor`. If
 new speech starts while a tool task is active, the runtime cancels the active
 task; the current tools are stubs, but the interruption boundary is now in the
 right place for real actions.
 
+Use `--audio-source livekit-room` to attach the same runtime to a LiveKit room.
 The optional `--stt-provider livekit-inference` path uses LiveKit Inference
 (`deepgram/nova-3` by default). That path requires LiveKit API credentials and
 is useful as a managed streaming STT comparison, but it is not the local-first

@@ -15,7 +15,7 @@ microphone -> VAD/segmentation -> ASR -> Ollama intent plan -> tool executor
 New LiveKit runtime shape:
 
 ```text
-LiveKit room audio -> local STT -> Ollama intent plan -> dry-run tools
+local microphone -> local STT -> Ollama intent plan -> dry-run tools
 ```
 
 Implemented so far:
@@ -41,8 +41,8 @@ Implemented so far:
   `open_brave_browser() -> open_gmail()`.
 - If Ollama is unavailable for an unprefixed command, Lola now reports an
   explicit intent-unavailable error instead of silently logging `ignored`.
-- `lola-livekit` has been added as the v0.1 LiveKit worker path. It subscribes
-  to LiveKit audio tracks, runs local VAD and faster-whisper by default, sends
+- `lola-livekit` has been added as the v0.1 LiveKit runtime path. It listens to
+  the local microphone by default, runs local VAD and faster-whisper, sends
   final text to the existing Ollama parser, and runs stub dry-run tool plans.
 - The LiveKit runtime has an interruption boundary: new speech cancels any
   currently active tool task. Today the tools are stubs, but this is where real
@@ -72,10 +72,11 @@ Important current observations:
   Runtime dylib. Fix the Sherpa wheel/runtime combination before real mic
   testing.
 - LiveKit does not currently use the local Sherpa/Moonshine ASR providers. The
-  default LiveKit runtime STT is local faster-whisper over room audio, so it is
-  local-first but still batch ASR after VAD. `--stt-provider livekit-inference`
-  is available for managed streaming STT comparison and requires LiveKit API
-  credentials.
+  default LiveKit runtime STT is local faster-whisper over local mic audio, so
+  it is local-first but still batch ASR after VAD. `--audio-source livekit-room`
+  switches the same runtime to a LiveKit room. `--stt-provider
+  livekit-inference` is available for managed streaming STT comparison and
+  requires LiveKit API credentials.
 
 Recommended next implementation:
 

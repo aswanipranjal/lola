@@ -16,10 +16,11 @@ from .asr import (
     MicrophoneConfig,
     UtteranceSegmenter,
     build_audio_preprocessor,
+    _sounddevice_blocks,
 )
 from .events import AudioUtterance
 from .intent import IntentParser, OllamaIntentConfig, OllamaIntentParser
-from .pipeline import IntentToolOrchestrator, LogFn
+from .pipeline import IntentToolOrchestrator, LogFn, VoiceAgent
 from .tools import DryRunToolExecutor
 
 
@@ -27,6 +28,7 @@ from .tools import DryRunToolExecutor
 class LiveKitRuntimeConfig:
     agent_name: str = "lola"
     language: str = "en"
+    audio_source: str = "local-mic"
     stt_provider: str = "local-faster-whisper"
     livekit_stt_model: str = "deepgram/nova-3"
     model: str = "base"
@@ -35,6 +37,19 @@ class LiveKitRuntimeConfig:
     beam_size: int = 1
     sample_rate: int = 16_000
     debug_audio: bool = False
+    device: int | str | None = None
+    vad_mode: str = "adaptive"
+    start_threshold: float = 0.015
+    stop_threshold: float = 0.010
+    silence_ms: int = 700
+    min_speech_ms: int = 250
+    max_utterance_ms: int = 12_000
+    noise_multiplier: float = 5.0
+    noise_update_alpha: float = 0.05
+    denoise_mode: str = "off"
+    denoise_strength: float = 1.0
+    denoise_min_gain: float = 0.15
+    noise_profile_ms: int = 1_000
     ollama_model: str = "llama3.2:3b"
     ollama_host: str = "http://localhost:11434"
     ollama_timeout: float = 8.0
@@ -46,8 +61,20 @@ def build_livekit_orchestrator(
     config: LiveKitRuntimeConfig,
     log: LogFn = print,
 ) -> IntentToolOrchestrator:
+    parser = build_livekit_parser(config, log=log)
+    return IntentToolOrchestrator(
+        parser=parser,
+        tools=DryRunToolExecutor(),
+        log=log,
+    )
+
+
+def build_livekit_parser(
+    config: LiveKitRuntimeConfig,
+    log: LogFn = print,
+) -> OllamaIntentParser:
     fallback = IntentParser()
-    parser = OllamaIntentParser(
+    return OllamaIntentParser(
         config=OllamaIntentConfig(
             model=config.ollama_model,
             host=config.ollama_host,
@@ -57,20 +84,18 @@ def build_livekit_orchestrator(
         fallback=fallback,
         log=log if config.debug_intent else None,
     )
-    return IntentToolOrchestrator(
-        parser=parser,
-        tools=DryRunToolExecutor(),
-        log=log,
-    )
 
 
 def main(argv: list[str] | None = None) -> None:
     config, livekit_args = parse_args(argv)
-    if not livekit_args:
-        livekit_args = ["console"]
+    if config.audio_source == "livekit-room":
+        if not livekit_args:
+            livekit_args = ["console"]
+        sys.argv = [sys.argv[0], *livekit_args]
+        run_livekit_worker(config)
+        return
 
-    sys.argv = [sys.argv[0], *livekit_args]
-    run_livekit_worker(config)
+    run_local_mic_runtime(config)
 
 
 def parse_args(argv: list[str] | None = None) -> tuple[LiveKitRuntimeConfig, list[str]]:
@@ -87,6 +112,12 @@ def parse_args(argv: list[str] | None = None) -> tuple[LiveKitRuntimeConfig, lis
         "--language",
         default="en",
         help="Primary STT language code for the LiveKit runtime.",
+    )
+    parser.add_argument(
+        "--audio-source",
+        choices=("local-mic", "livekit-room"),
+        default="local-mic",
+        help="Where the runtime reads audio from.",
     )
     parser.add_argument(
         "--stt-provider",
@@ -107,6 +138,24 @@ def parse_args(argv: list[str] | None = None) -> tuple[LiveKitRuntimeConfig, lis
     parser.add_argument("--compute-type", default="int8", help="Local faster-whisper compute type.")
     parser.add_argument("--beam-size", type=int, default=1)
     parser.add_argument("--sample-rate", type=int, default=16_000)
+    parser.add_argument("--device", help="Local microphone input device index or name.")
+    parser.add_argument(
+        "--vad-mode",
+        choices=("adaptive", "fixed"),
+        default="adaptive",
+        help="Voice activity detection strategy for local microphone capture.",
+    )
+    parser.add_argument("--start-threshold", type=float, default=0.015)
+    parser.add_argument("--stop-threshold", type=float, default=0.010)
+    parser.add_argument("--silence-ms", type=int, default=700)
+    parser.add_argument("--min-speech-ms", type=int, default=250)
+    parser.add_argument("--max-utterance-ms", type=int, default=12_000)
+    parser.add_argument("--noise-multiplier", type=float, default=5.0)
+    parser.add_argument("--noise-update-alpha", type=float, default=0.05)
+    parser.add_argument("--denoise", choices=("off", "spectral"), default="off")
+    parser.add_argument("--denoise-strength", type=float, default=1.0)
+    parser.add_argument("--denoise-min-gain", type=float, default=0.15)
+    parser.add_argument("--noise-profile-ms", type=int, default=1_000)
     parser.add_argument(
         "--debug-audio",
         action="store_true",
@@ -143,6 +192,7 @@ def parse_args(argv: list[str] | None = None) -> tuple[LiveKitRuntimeConfig, lis
     config = LiveKitRuntimeConfig(
         agent_name=args.agent_name,
         language=args.language,
+        audio_source=args.audio_source,
         stt_provider=args.stt_provider,
         livekit_stt_model=args.livekit_stt_model,
         model=args.model,
@@ -151,6 +201,19 @@ def parse_args(argv: list[str] | None = None) -> tuple[LiveKitRuntimeConfig, lis
         beam_size=args.beam_size,
         sample_rate=args.sample_rate,
         debug_audio=args.debug_audio,
+        device=_parse_device(args.device),
+        vad_mode=args.vad_mode,
+        start_threshold=args.start_threshold,
+        stop_threshold=args.stop_threshold,
+        silence_ms=args.silence_ms,
+        min_speech_ms=args.min_speech_ms,
+        max_utterance_ms=args.max_utterance_ms,
+        noise_multiplier=args.noise_multiplier,
+        noise_update_alpha=args.noise_update_alpha,
+        denoise_mode=args.denoise,
+        denoise_strength=args.denoise_strength,
+        denoise_min_gain=args.denoise_min_gain,
+        noise_profile_ms=args.noise_profile_ms,
         ollama_model=args.ollama_model,
         ollama_host=args.ollama_host,
         ollama_timeout=args.ollama_timeout,
@@ -181,6 +244,44 @@ def run_livekit_worker(config: LiveKitRuntimeConfig) -> None:
         )
 
     agents.cli.run_app(server)
+
+
+def run_local_mic_runtime(config: LiveKitRuntimeConfig) -> None:
+    mic_config = MicrophoneConfig(
+        sample_rate=config.sample_rate,
+        block_ms=30,
+        start_threshold=config.start_threshold,
+        stop_threshold=config.stop_threshold,
+        silence_ms=config.silence_ms,
+        min_speech_ms=config.min_speech_ms,
+        max_utterance_ms=config.max_utterance_ms,
+        device=config.device,
+        debug_audio=config.debug_audio,
+        vad_mode=config.vad_mode,
+        noise_multiplier=config.noise_multiplier,
+        noise_update_alpha=config.noise_update_alpha,
+        denoise_mode=config.denoise_mode,
+        denoise_strength=config.denoise_strength,
+        denoise_min_gain=config.denoise_min_gain,
+        noise_profile_ms=config.noise_profile_ms,
+    )
+    transcriber = FasterWhisperTranscriber(
+        FasterWhisperConfig(
+            model_size=config.model,
+            device=config.model_device,
+            compute_type=config.compute_type,
+            beam_size=config.beam_size,
+            language=config.language,
+        )
+    )
+    asr = MicrophoneASR(transcriber=transcriber, config=mic_config)
+    parser = build_livekit_parser(config, log=print)
+    agent = VoiceAgent(asr=asr, parser=parser, tools=DryRunToolExecutor(), log=print)
+    print(
+        "livekit: local mic listening; final transcripts are routed to Ollama "
+        "intent recognition and dry-run tool plans"
+    )
+    agent.run()
 
 
 async def _run_room_agent(
@@ -270,6 +371,68 @@ async def _consume_audio_track(
         on_final_text=on_final_text,
         log=log,
     )
+
+
+async def _consume_local_microphone(
+    *,
+    config: LiveKitRuntimeConfig,
+    on_interruption: Callable[[], Awaitable[None]],
+    on_final_text: Callable[[str], Awaitable[None]],
+    log: LogFn,
+) -> None:
+    mic_config = MicrophoneConfig(
+        sample_rate=config.sample_rate,
+        block_ms=30,
+        start_threshold=config.start_threshold,
+        stop_threshold=config.stop_threshold,
+        silence_ms=config.silence_ms,
+        min_speech_ms=config.min_speech_ms,
+        max_utterance_ms=config.max_utterance_ms,
+        device=config.device,
+        debug_audio=config.debug_audio,
+        vad_mode=config.vad_mode,
+        noise_multiplier=config.noise_multiplier,
+        noise_update_alpha=config.noise_update_alpha,
+        denoise_mode=config.denoise_mode,
+        denoise_strength=config.denoise_strength,
+        denoise_min_gain=config.denoise_min_gain,
+        noise_profile_ms=config.noise_profile_ms,
+    )
+    segmenter = UtteranceSegmenter(
+        mic_config,
+        preprocessor=build_audio_preprocessor(mic_config),
+    )
+    transcriber = FasterWhisperTranscriber(
+        FasterWhisperConfig(
+            model_size=config.model,
+            device=config.model_device,
+            compute_type=config.compute_type,
+            beam_size=config.beam_size,
+            language=config.language,
+        )
+    )
+
+    async def transcribe_utterance(utterance: AudioUtterance) -> None:
+        if config.debug_audio:
+            log(f"livekit: local ASR transcribing {utterance.duration_seconds:.2f}s")
+        started = time.perf_counter()
+        segment = await asyncio.to_thread(transcriber.transcribe, utterance)
+        elapsed = time.perf_counter() - started
+        if segment is None:
+            if config.debug_audio:
+                log(f"livekit: local ASR no transcript elapsed={elapsed:.2f}s")
+            return
+        log(f"livekit: final text={segment.text!r} elapsed={elapsed:.2f}s")
+        await on_final_text(segment.text)
+
+    for block in _sounddevice_blocks(mic_config):
+        was_recording = segmenter.is_recording
+        utterance = segmenter.accept(block)
+        if not was_recording and segmenter.is_recording:
+            await on_interruption()
+            log("livekit: speech started")
+        if utterance is not None:
+            await transcribe_utterance(utterance)
 
 
 async def _consume_audio_track_with_livekit_inference(
@@ -400,6 +563,15 @@ def _resample_linear(np: Any, audio: Any, source_rate: int, target_rate: int) ->
     source_x = np.linspace(0.0, duration, num=audio.size, endpoint=False)
     target_x = np.linspace(0.0, duration, num=target_size, endpoint=False)
     return np.interp(target_x, source_x, audio).astype(np.float32)
+
+
+def _parse_device(device: str | None) -> int | str | None:
+    if device is None:
+        return None
+    stripped = device.strip()
+    if stripped.isdecimal():
+        return int(stripped)
+    return device
 
 
 async def _run_stub_tool_plan(
