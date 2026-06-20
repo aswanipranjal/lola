@@ -5,7 +5,7 @@ Lola now has the scaffold for a bounded agent loop:
 ```text
 ASR transcript
 -> AgentRuntime
--> OllamaIntentParser with current context + tool registry descriptions
+-> OllamaIntentParser or OpenAIIntentParser with current context + tool registry descriptions
 -> structured tool_plan intent
 -> ToolExecutor
 -> ToolResult recorded back into AgentContext
@@ -45,7 +45,8 @@ returned success.
     manually duplicated prompt list.
 
 - `lola/intent.py`
-  - `OllamaIntentParser` is now the active planner.
+  - `OllamaIntentParser` is the default local planner.
+  - `OpenAIIntentParser` is available with `--intent-provider openai`.
   - It receives a context snapshot before each final transcript is parsed.
   - It returns a validated `tool_plan` or `unknown`.
   - Rule-based fallback is disabled.
@@ -57,6 +58,8 @@ returned success.
   - Executes only validated intents through the configured executor.
   - In multi-step mode, executes only the first planned step per iteration so
     the planner must observe before choosing UI clicks.
+  - After a successful `click` or `click_ui`, forces a fresh `observe_screen`
+    before the planner can choose another action.
   - Records execution results back into context for the next turn.
 
 - `lola/tools.py`
@@ -103,9 +106,9 @@ uv run lola --input mic --asr-provider moonshine \
 ```
 
 `observe_screen` returns compact structured JSON with a Peekaboo snapshot id,
-ranked relevant elements, and a smaller fallback element list. The executor
-ranks visible elements against the active transcript before returning them to
-the planner:
+ranked relevant elements, task hints, and a smaller fallback element list. The
+executor ranks visible elements against the active transcript before returning
+them to the planner:
 
 ```json
 {
@@ -113,6 +116,15 @@ the planner:
   "snapshot": "snap-1",
   "app": "WhatsApp",
   "query": "open whatsapp and text hi to pallavi",
+  "task_hints": {
+    "intent_family": "send_message",
+    "message_text": "hi",
+    "recipient": "pallavi",
+    "active_context": {
+      "label": "Pallavi (DM)",
+      "reason": "screen title or main container matches requested recipient"
+    }
+  },
   "relevant_elements": [
     {
       "label": "Sent to Pallavi",
@@ -127,24 +139,49 @@ the planner:
 
 The planner prompt tells the model to prefer `relevant_elements` before the
 broader `elements` list, and to use `click_ui(element_id=..., snapshot=...)`
-after observation when an exact element id is available.
+after observation when an exact element id is available. For send-message
+commands, `task_hints` are extracted with conservative regex-style parsing from
+the active transcript and current observation. They expose the requested
+recipient, exact message text, input candidates, and whether the current screen
+already appears to be the requested chat. They are hints, not hidden commands:
+the model still has to choose the next bounded tool call. For Slack, if the
+requested recipient is not visible, the hints include a bounded navigation
+suggestion using Slack's quick switcher before typing the message.
 
 Peekaboo action results are also compacted before entering planner context.
 For example, a successful click becomes a small `peekaboo_action` summary with
 the clicked element, app, element id, and snapshot instead of the full Peekaboo
 debug payload.
 
-In multi-step mode Lola still replans after visual actions. If the model had
-already returned a valid continuation such as:
+In multi-step mode Lola still replans after visual actions. If the model returns
+a multi-step continuation such as:
 
 ```text
 click_ui(contact) -> type_text("Hi") -> press_hotkey("enter")
 ```
 
-and the next planner call fails or returns `unknown`, the runtime may continue
-only the safe pending non-visual steps: `type_text` and `press_hotkey`. It does
-not continue pending `click_ui` steps, because those should be based on a fresh
-screen observation.
+the runtime executes only the first step:
+
+```text
+click_ui(contact)
+```
+
+After that click succeeds, Lola forces:
+
+```text
+observe_screen(...)
+```
+
+Only then does it call the planner again. The model must use the latest
+observation to decide whether the next action should be `type_text`,
+`press_hotkey`, another `click_ui`, or no action. This prevents the runtime from
+blindly typing after a click that may have opened the wrong panel, profile, or
+surface.
+
+For send-message requests, once the planner chooses `type_text(message_text)`,
+the runtime forces `press_hotkey(keys="enter")` as the next step when there is
+step budget left. This avoids spending the final turn on another observation
+after the message text has already been pasted.
 
 Use `--debug-intent` while tuning. Lola prints the raw Ollama plan before
 validation/execution, which makes it easier to distinguish planner issues from
@@ -177,24 +214,31 @@ run arbitrary shell, arbitrary AppleScript, or unrestricted coordinate clicks.
 1. Validate one app workflow end-to-end:
    - Start with Brave or Spotify.
    - Use console input first.
-   - Watch whether the model chooses `observe_screen` before `click_ui`.
+   - Watch whether the model uses the forced post-click observation before
+     choosing the next action.
 
-2. Add confirmation behavior:
+2. Add typed-action readiness checks:
+   - Before `type_text`, require evidence that a visible/focused input,
+     composer, or search field is ready.
+   - If readiness is unclear, ask the planner/verifier for another observation
+     or return `unknown command`.
+
+3. Add confirmation behavior:
    - If `needs_confirmation=true`, print the planner's `clarifying_question`
      instead of executing.
    - Later wire spoken yes/no confirmation.
 
-3. Improve tool result detail:
+4. Improve tool result detail:
    - Record which step failed.
    - Return the command argv or app/url in debug mode.
    - Keep this local-only for safety.
 
-4. Improve stop detection:
+5. Improve stop detection:
    - Right now the loop stops when the planner returns no action, a failure
      happens, or max steps is hit.
    - Add an explicit `done` signal if local models keep repeating actions.
 
-5. Keep screenshot/click automation bounded:
+6. Keep screenshot/click automation bounded:
    - Use it for tasks that cannot be represented as named tools.
    - Do not expose arbitrary shell, arbitrary AppleScript, or unconstrained
      coordinate clicking to the planner.

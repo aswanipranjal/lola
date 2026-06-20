@@ -20,7 +20,12 @@ from .asr import (
     print_input_devices,
     probe_microphone,
 )
-from .intent import OllamaIntentConfig, OllamaIntentParser
+from .intent import (
+    OllamaIntentConfig,
+    OllamaIntentParser,
+    OpenAIIntentConfig,
+    OpenAIIntentParser,
+)
 from .pipeline import VoiceAgent
 from .tools import AppleScriptToolExecutor, DryRunToolExecutor, PeekabooToolExecutor
 
@@ -53,6 +58,18 @@ def build_tool_executor(args: argparse.Namespace):
 
 
 def build_intent_parser(args: argparse.Namespace):
+    if args.intent_provider == "openai":
+        return OpenAIIntentParser(
+            config=OpenAIIntentConfig(
+                model=args.openai_model,
+                base_url=args.openai_base_url,
+                timeout_seconds=args.openai_timeout,
+                temperature=args.openai_temperature,
+                require_wake_word=args.intent_require_wake,
+                api_key_env=args.openai_api_key_env,
+            ),
+            log=print if args.debug_intent else None,
+        )
     return OllamaIntentParser(
         config=OllamaIntentConfig(
             model=args.ollama_model,
@@ -199,7 +216,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--intent-provider",
-        choices=("ollama",),
+        choices=("ollama", "openai"),
         default="ollama",
         help="Intent recognition backend. Rule-based tool calling is disabled.",
     )
@@ -223,6 +240,32 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=float,
         default=30.0,
         help="Seconds to wait for an Ollama intent response before reporting unknown command.",
+    )
+    parser.add_argument(
+        "--openai-model",
+        default="gpt-4.1-mini",
+        help="OpenAI model used by --intent-provider openai.",
+    )
+    parser.add_argument(
+        "--openai-base-url",
+        default="https://api.openai.com/v1",
+        help="OpenAI-compatible API base URL.",
+    )
+    parser.add_argument(
+        "--openai-timeout",
+        type=float,
+        default=30.0,
+        help="Seconds to wait for an OpenAI intent response before reporting unknown command.",
+    )
+    parser.add_argument(
+        "--openai-temperature",
+        type=float,
+        help="Optional OpenAI sampling temperature. Omit to use the model default.",
+    )
+    parser.add_argument(
+        "--openai-api-key-env",
+        default="OPENAI_API_KEY",
+        help="Environment variable containing the OpenAI API key.",
     )
     parser.add_argument(
         "--debug-intent",

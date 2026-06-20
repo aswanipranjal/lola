@@ -171,14 +171,14 @@ class AgentRuntimeTest(unittest.TestCase):
         self.assertEqual(len(executor.intents), 1)
         self.assertEqual(executor.intents[0].slots["steps"], [{"tool": "open_app", "args": {"app": "Spotify"}}])
 
-    def test_multi_step_loop_continues_safe_pending_steps_when_replan_fails(self):
+    def test_multi_step_loop_forces_observe_after_click_before_replan(self):
         planner = FakePlanner(
             [
                 Intent(
                     name="tool_plan",
                     slots={
                         "steps": [
-                            {"tool": "click_ui", "args": {"element_id": "elem_24"}},
+                            {"tool": "click_ui", "args": {"element_id": "elem_24", "app": "WhatsApp"}},
                             {"tool": "type_text", "args": {"text": "Hi"}},
                             {"tool": "press_hotkey", "args": {"keys": "enter"}},
                         ],
@@ -190,7 +190,7 @@ class AgentRuntimeTest(unittest.TestCase):
                 Intent(name="unknown", raw_text="open whatsapp and send Hi to Pallavi"),
             ]
         )
-        executor = FakeExecutor(messages=["clicked Pallavi", "typed text", "pressed enter"])
+        executor = FakeExecutor(messages=["clicked Pallavi", '{"type":"peekaboo_observation"}'])
         runtime = AgentRuntime(
             planner=planner,
             tools=executor,
@@ -205,9 +205,175 @@ class AgentRuntimeTest(unittest.TestCase):
         self.assertTrue(result.ok)
         self.assertEqual(
             [intent.slots["steps"][0]["tool"] for intent in executor.intents],
-            ["click_ui", "type_text", "press_hotkey"],
+            ["click_ui", "observe_screen"],
         )
-        self.assertIn("agent ran: click_ui -> type_text -> press_hotkey", result.message)
+        self.assertEqual(
+            executor.intents[1].slots["steps"],
+            [{"tool": "observe_screen", "args": {"app": "WhatsApp"}}],
+        )
+        self.assertIn("agent ran: click_ui -> observe_screen", result.message)
+
+    def test_multi_step_loop_acts_after_forced_observation(self):
+        planner = FakePlanner(
+            [
+                Intent(
+                    name="tool_plan",
+                    slots={
+                        "steps": [
+                            {"tool": "click_ui", "args": {"element_id": "elem_24"}},
+                            {"tool": "type_text", "args": {"text": "Hi"}},
+                        ],
+                        "needs_confirmation": False,
+                    },
+                    raw_text="open whatsapp and send Hi to Pallavi",
+                ),
+                Intent(
+                    name="tool_plan",
+                    slots={
+                        "steps": [{"tool": "type_text", "args": {"text": "Hi"}}],
+                        "needs_confirmation": False,
+                    },
+                    raw_text="open whatsapp and send Hi to Pallavi",
+                ),
+            ]
+        )
+        executor = FakeExecutor(messages=["clicked Pallavi", '{"type":"peekaboo_observation"}', "typed text"])
+        runtime = AgentRuntime(
+            planner=planner,
+            tools=executor,
+            max_steps=4,
+            log=lambda _: None,
+        )
+
+        result = runtime.handle_segment(SpeechSegment("open whatsapp and send Hi to Pallavi"))
+
+        self.assertIsNotNone(result)
+        assert result is not None
+        self.assertTrue(result.ok)
+        self.assertEqual(
+            [intent.slots["steps"][0]["tool"] for intent in executor.intents],
+            ["click_ui", "observe_screen", "type_text", "press_hotkey"],
+        )
+        self.assertIn("agent ran: click_ui -> observe_screen -> type_text -> press_hotkey", result.message)
+
+    def test_multi_step_loop_forces_enter_after_typing_send_message(self):
+        planner = FakePlanner(
+            [
+                Intent(
+                    name="tool_plan",
+                    slots={
+                        "steps": [{"tool": "type_text", "args": {"text": "Hi", "app": "Slack"}}],
+                        "needs_confirmation": False,
+                    },
+                    raw_text="open slack and send Hi to Pranjal",
+                ),
+            ]
+        )
+        executor = FakeExecutor(messages=["typed text", "pressed enter"])
+        runtime = AgentRuntime(
+            planner=planner,
+            tools=executor,
+            max_steps=2,
+            log=lambda _: None,
+        )
+
+        result = runtime.handle_segment(SpeechSegment("open slack and send Hi to Pranjal"))
+
+        self.assertIsNotNone(result)
+        assert result is not None
+        self.assertTrue(result.ok)
+        self.assertEqual(
+            [intent.slots["steps"][0]["tool"] for intent in executor.intents],
+            ["type_text", "press_hotkey"],
+        )
+        self.assertEqual(
+            executor.intents[1].slots["steps"],
+            [{"tool": "press_hotkey", "args": {"keys": "enter", "app": "Slack"}}],
+        )
+        self.assertIn("agent ran: type_text -> press_hotkey", result.message)
+
+    def test_multi_step_loop_finishes_send_after_verified_active_context_at_budget(self):
+        active_chat_observation = (
+            '{"type":"peekaboo_observation","app":"Slack","task_hints":'
+            '{"intent_family":"send_message","message_text":"HI","recipient":"Pranjal",'
+            '"active_context":{"label":"Pranjal (DM) - Proximity - Slack",'
+            '"reason":"screen title or main container matches requested recipient"}}}'
+        )
+        planner = FakePlanner(
+            [
+                Intent(
+                    name="tool_plan",
+                    slots={"steps": [{"tool": "open_app", "args": {"app": "Slack"}}]},
+                    raw_text="open slack send HI to Pranjal",
+                ),
+                Intent(
+                    name="tool_plan",
+                    slots={"steps": [{"tool": "observe_screen", "args": {"app": "Slack"}}]},
+                    raw_text="open slack send HI to Pranjal",
+                ),
+                Intent(
+                    name="tool_plan",
+                    slots={"steps": [{"tool": "press_hotkey", "args": {"keys": "cmd+k", "app": "Slack"}}]},
+                    raw_text="open slack send HI to Pranjal",
+                ),
+                Intent(
+                    name="tool_plan",
+                    slots={"steps": [{"tool": "type_text", "args": {"text": "Pranjal", "app": "Slack"}}]},
+                    raw_text="open slack send HI to Pranjal",
+                ),
+                Intent(
+                    name="tool_plan",
+                    slots={"steps": [{"tool": "observe_screen", "args": {"app": "Slack"}}]},
+                    raw_text="open slack send HI to Pranjal",
+                ),
+            ]
+        )
+        executor = FakeExecutor(
+            messages=[
+                "opened Slack",
+                '{"type":"peekaboo_observation","app":"Slack"}',
+                "opened switcher",
+                "typed recipient",
+                "selected recipient",
+                active_chat_observation,
+                "typed message",
+                "sent message",
+            ]
+        )
+        runtime = AgentRuntime(
+            planner=planner,
+            tools=executor,
+            max_steps=6,
+            log=lambda _: None,
+        )
+
+        result = runtime.handle_segment(SpeechSegment("open slack send HI to Pranjal"))
+
+        self.assertIsNotNone(result)
+        assert result is not None
+        self.assertTrue(result.ok)
+        self.assertEqual(
+            [intent.slots["steps"][0]["tool"] for intent in executor.intents],
+            [
+                "open_app",
+                "observe_screen",
+                "press_hotkey",
+                "type_text",
+                "press_hotkey",
+                "observe_screen",
+                "type_text",
+                "press_hotkey",
+            ],
+        )
+        self.assertEqual(
+            executor.intents[-2].slots["steps"],
+            [{"tool": "type_text", "args": {"text": "HI", "app": "Slack"}}],
+        )
+        self.assertEqual(
+            executor.intents[-1].slots["steps"],
+            [{"tool": "press_hotkey", "args": {"keys": "enter", "app": "Slack"}}],
+        )
+        self.assertIn("agent ran: open_app -> observe_screen", result.message)
 
     def test_multi_step_loop_does_not_continue_pending_clicks(self):
         planner = FakePlanner(
@@ -237,8 +403,9 @@ class AgentRuntimeTest(unittest.TestCase):
         result = runtime.handle_segment(SpeechSegment("click through a UI"))
 
         self.assertIsNotNone(result)
-        self.assertEqual(len(executor.intents), 1)
+        self.assertEqual(len(executor.intents), 2)
         self.assertEqual(executor.intents[0].slots["steps"], [{"tool": "click_ui", "args": {"element_id": "elem_1"}}])
+        self.assertEqual(executor.intents[1].slots["steps"], [{"tool": "observe_screen", "args": {}}])
 
 
 if __name__ == "__main__":

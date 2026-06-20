@@ -134,6 +134,22 @@ On the current local machine, installed Ollama models observed include
 `qwen2.5:14b`, `qwen3.5:latest`, and `glm-5.1:cloud`; pass one explicitly with
 `--ollama-model` if `llama3.2:3b` is not installed.
 
+Run with OpenAI intent recognition:
+
+```bash
+OPENAI_API_KEY=... uv run lola --input console \
+  --intent-provider openai \
+  --openai-model gpt-4.1-mini \
+  --tools peekaboo \
+  --agent-max-steps 6 \
+  --debug-intent
+```
+
+OpenAI intent recognition uses the same bounded `tool_plan` schema and the
+same local tool executor as Ollama. For now, it sends the transcript and
+current compressed planner context directly to OpenAI. Add a privacy/redaction
+filter before using it with sensitive screens.
+
 ## LiveKit Runtime
 
 The classic `lola` CLI still owns the local microphone ASR experiments. The
@@ -294,11 +310,12 @@ inspection should plug in next.
 
 ## Intent Provider
 
-Lola currently exposes one active intent recognition path:
+Lola currently exposes these intent recognition paths:
 
 | Provider | Command flag | Behavior |
 | --- | --- | --- |
 | Ollama parser | `--intent-provider ollama` | Default. Sends the command text to a local Ollama model and asks for structured JSON matching Lola's tool-plan schema. If the model does not produce a valid plan, Lola prints `unknown command`. |
+| OpenAI parser | `--intent-provider openai` | Sends the command text and current compressed planner context to OpenAI Chat Completions and asks for the same structured tool-plan JSON. Requires `OPENAI_API_KEY`. |
 
 Useful Ollama flags:
 
@@ -306,6 +323,17 @@ Useful Ollama flags:
 --ollama-model llama3.2:3b
 --ollama-host http://localhost:11434
 --ollama-timeout 30
+--intent-require-wake
+--debug-intent
+```
+
+Useful OpenAI flags:
+
+```bash
+--openai-model gpt-4.1-mini
+--openai-base-url https://api.openai.com/v1
+--openai-timeout 30
+--openai-api-key-env OPENAI_API_KEY
 --intent-require-wake
 --debug-intent
 ```

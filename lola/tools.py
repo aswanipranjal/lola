@@ -561,6 +561,7 @@ def _summarize_peekaboo_observation(
     snapshot = _find_first_key(observation, ("snapshot_id", "snapshotId", "snapshot", "id"))
     raw_elements = _collect_ui_elements(observation, limit=80)
     query_tokens = _query_tokens(query or "")
+    task_hints = _build_observation_task_hints(query or "", raw_elements, query_tokens, app=app)
     ranked_elements = _rank_ui_elements(raw_elements, query_tokens)
     elements = [
         _compress_ui_element(element, query_tokens)
@@ -581,8 +582,12 @@ def _summarize_peekaboo_observation(
             "input_elements": len(raw_elements),
             "returned_elements": len(elements),
             "relevant_elements": len(relevant_elements),
-            "ranking": "query-token overlap, role priority, and visible-control usefulness",
+            "ranking": (
+                "query-token overlap, regex task hints, role priority, "
+                "and visible-control usefulness"
+            ),
         },
+        "task_hints": task_hints,
         "relevant_elements": relevant_elements,
         "elements": elements,
     }
@@ -738,6 +743,8 @@ def _rank_ui_elements(
             score += 2
         if role in {"menu", "menuitem", "menu item"}:
             score += 1
+        if _looks_like_root_window(label, item):
+            score -= 8
         if _is_generic_label(label) and score == 0:
             score -= 2
         if item.get("id"):
@@ -752,6 +759,161 @@ def _rank_ui_elements(
         ranked,
         key=lambda element: (-int(element.get("_score", 0)), int(element.get("_order", 0))),
     )
+
+
+def _build_observation_task_hints(
+    query: str,
+    elements: list[dict[str, Any]],
+    query_tokens: set[str],
+    *,
+    app: str | None = None,
+) -> dict[str, Any]:
+    hints: dict[str, Any] = {"intent_family": _query_intent_family(query)}
+    message = _extract_message_text(query)
+    if message:
+        hints["message_text"] = message
+    recipient = _extract_recipient(query)
+    if recipient:
+        hints["recipient"] = recipient
+
+    if recipient:
+        recipient_matches = _matching_elements(elements, _label_tokens(recipient), query_tokens)
+        if recipient_matches:
+            hints["recipient_candidates"] = recipient_matches[:5]
+        active = _active_context_candidate(recipient_matches)
+        if active is not None:
+            hints["active_context"] = active
+        elif _is_slack_observation(app, elements):
+            hints["navigation_hint"] = {
+                "reason": "requested recipient is not visible in the current Slack observation",
+                "suggested_steps": [
+                    {"tool": "press_hotkey", "args": {"keys": "cmd+k", "app": "Slack"}},
+                    {"tool": "type_text", "args": {"text": recipient, "app": "Slack"}},
+                    {"tool": "press_hotkey", "args": {"keys": "enter", "app": "Slack"}},
+                    {"tool": "observe_screen", "args": {"app": "Slack"}},
+                ],
+            }
+
+    input_candidates = [
+        _compress_ui_element(element, query_tokens)
+        for element in elements
+        if _looks_like_text_input(element)
+    ][:5]
+    if input_candidates:
+        hints["input_candidates"] = input_candidates
+
+    return hints
+
+
+def _is_slack_observation(app: str | None, elements: list[dict[str, Any]]) -> bool:
+    if isinstance(app, str) and app.casefold() == "slack":
+        return True
+    return any("slack" in str(element.get("label", "")).casefold() for element in elements[:20])
+
+
+def _query_intent_family(query: str) -> str | None:
+    normalized = query.casefold()
+    if re.search(r"\b(send|text|message|dm|write)\b", normalized):
+        return "send_message"
+    if re.search(r"\b(play|listen)\b", normalized):
+        return "play_media"
+    if re.search(r"\b(search|find)\b", normalized):
+        return "search"
+    return None
+
+
+def _extract_message_text(query: str) -> str | None:
+    patterns = (
+        r"\b(?:send|text|message|dm|write)\s+(?P<message>.+?)\s+\bto\b\s+(?P<recipient>.+)$",
+        r"\bto\b\s+(?P<recipient>.+?)\s+(?:send|text|message|dm|write)\s+(?P<message>.+)$",
+    )
+    for pattern in patterns:
+        match = re.search(pattern, query, flags=re.IGNORECASE)
+        if match is None:
+            continue
+        message = _clean_extracted_phrase(match.group("message"))
+        return message or None
+    return None
+
+
+def _extract_recipient(query: str) -> str | None:
+    patterns = (
+        r"\b(?:send|text|message|dm|write)\s+.+?\s+\bto\b\s+(?P<recipient>.+)$",
+        r"\bto\b\s+(?P<recipient>.+?)\s+(?:send|text|message|dm|write)\b",
+    )
+    for pattern in patterns:
+        match = re.search(pattern, query, flags=re.IGNORECASE)
+        if match is None:
+            continue
+        recipient = _clean_extracted_phrase(match.group("recipient"))
+        if recipient:
+            return recipient
+    return None
+
+
+def _clean_extracted_phrase(value: str) -> str:
+    return re.sub(r"\s+", " ", value.strip(" \t\r\n.,!?;:\"'")).strip()
+
+
+def _matching_elements(
+    elements: list[dict[str, Any]],
+    target_tokens: set[str],
+    query_tokens: set[str],
+) -> list[dict[str, Any]]:
+    if not target_tokens:
+        return []
+    matches: list[dict[str, Any]] = []
+    for element in elements:
+        label = str(element.get("label", ""))
+        label_tokens = _label_tokens(label)
+        overlap = sorted(token for token in target_tokens if token in label_tokens)
+        if not overlap:
+            continue
+        item = dict(element)
+        item["_matched_terms"] = overlap
+        score = len(overlap) * 10
+        role = str(item.get("role", "")).casefold()
+        if role in {"button", "checkbox", "menuitem", "menu item"}:
+            score += 3
+        if _looks_like_root_window(label, item):
+            score -= 6
+        if item.get("id"):
+            score += 1
+        item["_score"] = score
+        matches.append(_compress_ui_element(item, query_tokens | target_tokens))
+    return sorted(matches, key=lambda item: -int(item.get("score", 0)))
+
+
+def _active_context_candidate(elements: list[dict[str, Any]]) -> dict[str, Any] | None:
+    for element in elements:
+        label = str(element.get("label", ""))
+        role = str(element.get("role", "")).casefold()
+        if role in {"group", "other", "window"} and re.search(r"\b(dm|chat|conversation)\b", label, re.IGNORECASE):
+            return {
+                "label": _compress_label(label, _label_tokens(label)),
+                "reason": "screen title or main container matches requested recipient",
+            }
+    return None
+
+
+def _looks_like_text_input(element: dict[str, Any]) -> bool:
+    role = str(element.get("role", "")).casefold()
+    label = str(element.get("label", "")).casefold()
+    if role in {"textfield", "text field", "searchfield", "search field", "textarea"}:
+        return True
+    return bool(re.search(r"\b(message|compose|reply|search|type|write)\b", label))
+
+
+def _looks_like_root_window(label: str, element: dict[str, Any]) -> bool:
+    role = str(element.get("role", "")).casefold()
+    if role not in {"group", "other", "window"}:
+        return False
+    bounds = element.get("bounds")
+    if not isinstance(bounds, dict):
+        return False
+    width = bounds.get("width")
+    height = bounds.get("height")
+    return isinstance(width, int | float) and isinstance(height, int | float) and width >= 800 and height >= 500
 
 
 def _compress_ui_element(

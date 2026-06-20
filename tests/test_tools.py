@@ -553,6 +553,99 @@ class PeekabooToolExecutorTest(unittest.TestCase):
         self.assertEqual(payload["relevant_elements"][0]["matched_terms"], ["pallavi"])
         self.assertNotIn("whats happening", payload["relevant_elements"][0]["label"])
 
+    def test_observe_screen_adds_send_message_task_hints(self):
+        command = ("peekaboo", "see", "--json", "--app", "Slack")
+        runner = FakeRunner(
+            responses={
+                command: json.dumps(
+                    {
+                        "snapshot_id": "snap-slack",
+                        "elements": [
+                            {
+                                "id": "elem_1",
+                                "label": "Pranjal (DM) - Proximity - Slack",
+                                "role": "group",
+                                "bounds": {"x": 156, "y": 108, "width": 1200, "height": 800},
+                            },
+                            {
+                                "id": "elem_2",
+                                "label": "Message Pranjal",
+                                "role": "text field",
+                                "bounds": {"x": 220, "y": 850, "width": 900, "height": 44},
+                            },
+                            {
+                                "id": "elem_3",
+                                "label": "Slack",
+                                "role": "menu",
+                                "bounds": {"x": 44, "y": 0, "width": 56, "height": 33},
+                            },
+                        ],
+                    }
+                ).encode("utf-8")
+            }
+        )
+        executor = PeekabooToolExecutor(run_command=runner)
+
+        result = executor.execute(
+            Intent(
+                name="tool_plan",
+                raw_text="open slack and send Hi to Pranjal",
+                slots={"steps": [{"tool": "observe_screen", "args": {"app": "Slack"}}]},
+            )
+        )
+
+        self.assertTrue(result.ok)
+        payload = json.loads(result.message)
+        self.assertEqual(payload["task_hints"]["intent_family"], "send_message")
+        self.assertEqual(payload["task_hints"]["message_text"], "Hi")
+        self.assertEqual(payload["task_hints"]["recipient"], "Pranjal")
+        self.assertEqual(payload["task_hints"]["active_context"]["label"], "Pranjal (DM) - Proximity - Slack")
+        self.assertEqual(payload["task_hints"]["input_candidates"][0]["id"], "elem_2")
+        self.assertIn("regex task hints", payload["compression"]["ranking"])
+
+    def test_observe_screen_adds_slack_navigation_hint_when_recipient_missing(self):
+        command = ("peekaboo", "see", "--json", "--app", "Slack")
+        runner = FakeRunner(
+            responses={
+                command: json.dumps(
+                    {
+                        "snapshot_id": "snap-slack",
+                        "elements": [
+                            {
+                                "id": "elem_1",
+                                "label": "general (Channel) - Proximity - Slack",
+                                "role": "group",
+                                "bounds": {"x": 156, "y": 108, "width": 1200, "height": 800},
+                            },
+                            {
+                                "id": "elem_2",
+                                "label": "Slack",
+                                "role": "menu",
+                                "bounds": {"x": 44, "y": 0, "width": 56, "height": 33},
+                            },
+                        ],
+                    }
+                ).encode("utf-8")
+            }
+        )
+        executor = PeekabooToolExecutor(run_command=runner)
+
+        result = executor.execute(
+            Intent(
+                name="tool_plan",
+                raw_text="open slack send HI to Pranjal",
+                slots={"steps": [{"tool": "observe_screen", "args": {"app": "Slack"}}]},
+            )
+        )
+
+        self.assertTrue(result.ok)
+        payload = json.loads(result.message)
+        self.assertEqual(payload["task_hints"]["message_text"], "HI")
+        self.assertEqual(payload["task_hints"]["recipient"], "Pranjal")
+        suggested = payload["task_hints"]["navigation_hint"]["suggested_steps"]
+        self.assertEqual(suggested[0], {"tool": "press_hotkey", "args": {"keys": "cmd+k", "app": "Slack"}})
+        self.assertEqual(suggested[1], {"tool": "type_text", "args": {"text": "Pranjal", "app": "Slack"}})
+
     def test_observe_screen_launches_app_and_retries_when_window_is_missing(self):
         observe = ("peekaboo", "see", "--json", "--app", "Brave Browser")
         window_missing = (

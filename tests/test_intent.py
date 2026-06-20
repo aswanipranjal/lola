@@ -7,6 +7,9 @@ from lola.intent import (
     OllamaIntentConfig,
     OllamaIntentError,
     OllamaIntentParser,
+    OpenAIIntentConfig,
+    OpenAIIntentError,
+    OpenAIIntentParser,
     _ollama_system_prompt,
 )
 
@@ -178,9 +181,118 @@ class OllamaIntentParserTest(unittest.TestCase):
         self.assertIn("playing a song in Spotify", prompt)
         self.assertIn("Set should_act=false only after", prompt)
         self.assertIn("full active_request is complete", prompt)
+        self.assertIn("task_hints", prompt)
+        self.assertIn("active_context matches the requested recipient", prompt)
+        self.assertIn("prefer type_text(message_text)", prompt)
+        self.assertIn("navigation_hint", prompt)
+        self.assertIn("press_hotkey(keys='enter')", prompt)
+
+
+class OpenAIIntentParserTest(unittest.TestCase):
+    def test_parses_valid_tool_plan(self):
+        parser = FakeOpenAIIntentParser(
+            {
+                "should_act": True,
+                "confidence": 0.94,
+                "intent": "send_message",
+                "steps": [{"tool": "type_text", "args": {"text": "Hi"}}],
+                "needs_confirmation": False,
+                "clarifying_question": None,
+            }
+        )
+
+        intent = parser.parse(SpeechSegment("send Hi"))
+
+        self.assertIsNotNone(intent)
+        assert intent is not None
+        self.assertEqual(intent.name, "tool_plan")
+        self.assertEqual(intent.slots["intent"], "send_message")
+        self.assertEqual(intent.slots["steps"], [{"tool": "type_text", "args": {"text": "Hi"}}])
+
+    def test_normalizes_tool_call_shaped_response(self):
+        parser = FakeOpenAIIntentParser(
+            {
+                "name": "open_app",
+                "parameters": {"app": "Slack"},
+            }
+        )
+
+        intent = parser.parse(SpeechSegment("open slack and send Hi to Pranjal"))
+
+        self.assertIsNotNone(intent)
+        assert intent is not None
+        self.assertEqual(intent.name, "tool_plan")
+        self.assertEqual(intent.slots["intent"], "open_app")
+        self.assertEqual(intent.slots["steps"], [{"tool": "open_app", "args": {"app": "Slack"}}])
+
+    def test_invalid_openai_plan_returns_unknown(self):
+        parser = FakeOpenAIIntentParser({"unexpected": True})
+
+        intent = parser.parse(SpeechSegment("open slack"))
+
+        self.assertIsNotNone(intent)
+        assert intent is not None
+        self.assertEqual(intent.name, "unknown")
+        self.assertEqual(intent.slots["reason"], "openai_intent_unavailable")
+        self.assertIn("plan.should_act", intent.slots["error"])
+
+    def test_can_require_wake_word(self):
+        parser = FakeOpenAIIntentParser(
+            {
+                "should_act": True,
+                "confidence": 0.9,
+                "intent": "open_app",
+                "steps": [{"tool": "open_app", "args": {"app": "Slack"}}],
+                "needs_confirmation": False,
+                "clarifying_question": None,
+            },
+            config=OpenAIIntentConfig(require_wake_word=True),
+        )
+
+        self.assertIsNone(parser.parse(SpeechSegment("open slack")))
+
+    def test_openai_failure_returns_unknown(self):
+        parser = FakeOpenAIIntentParser(OpenAIIntentError("OPENAI_API_KEY is not set"))
+
+        intent = parser.parse(SpeechSegment("open slack"))
+
+        self.assertIsNotNone(intent)
+        assert intent is not None
+        self.assertEqual(intent.name, "unknown")
+        self.assertEqual(intent.slots["reason"], "openai_intent_unavailable")
+        self.assertEqual(intent.slots["error"], "OPENAI_API_KEY is not set")
+
+    def test_user_prompt_includes_context_snapshot(self):
+        parser = FakeOpenAIIntentParser(
+            {
+                "should_act": False,
+                "confidence": 0.2,
+                "intent": "unknown",
+                "steps": [],
+                "needs_confirmation": False,
+                "clarifying_question": None,
+            }
+        )
+        parser.set_context({"recent_transcripts": ["open slack"]})
+
+        payload = json.loads(parser._build_user_prompt("send Hi"))
+
+        self.assertEqual(payload["user_transcript"], "send Hi")
+        self.assertEqual(payload["current_context"]["recent_transcripts"], ["open slack"])
 
 
 class FakeOllamaIntentParser(OllamaIntentParser):
+    def __init__(self, response, config=None):
+        super().__init__(config=config)
+        self._response = response
+
+    def _request_plan(self, command: str):
+        if isinstance(self._response, Exception):
+            raise self._response
+        return self._response
+
+
+class FakeOpenAIIntentParser(OpenAIIntentParser):
     def __init__(self, response, config=None):
         super().__init__(config=config)
         self._response = response

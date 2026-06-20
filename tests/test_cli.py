@@ -10,9 +10,11 @@ from lola.cli import (
     _parse_capture_sample_rate,
     _parse_device,
     build_asr,
+    build_intent_parser,
     build_tool_executor,
     parse_args,
 )
+from lola.intent import OpenAIIntentParser
 from lola.tools import PeekabooToolExecutor
 
 
@@ -281,6 +283,53 @@ class CliTest(unittest.TestCase):
         self.assertEqual(args.ollama_host, "http://127.0.0.1:11434")
         self.assertEqual(args.ollama_timeout, 3)
         self.assertTrue(args.debug_intent)
+
+    def test_parses_openai_intent_flags(self):
+        args = parse_args(
+            [
+                "--intent-provider",
+                "openai",
+                "--intent-require-wake",
+                "--openai-model",
+                "gpt-4.1",
+                "--openai-base-url",
+                "https://example.test/v1",
+                "--openai-timeout",
+                "12",
+                "--openai-temperature",
+                "0",
+                "--openai-api-key-env",
+                "LOLA_OPENAI_KEY",
+                "--debug-intent",
+            ]
+        )
+
+        self.assertEqual(args.intent_provider, "openai")
+        self.assertTrue(args.intent_require_wake)
+        self.assertEqual(args.openai_model, "gpt-4.1")
+        self.assertEqual(args.openai_base_url, "https://example.test/v1")
+        self.assertEqual(args.openai_timeout, 12)
+        self.assertEqual(args.openai_temperature, 0)
+        self.assertEqual(args.openai_api_key_env, "LOLA_OPENAI_KEY")
+        self.assertTrue(args.debug_intent)
+
+    def test_builds_openai_intent_parser(self):
+        args = parse_args(
+            [
+                "--intent-provider",
+                "openai",
+                "--openai-model",
+                "gpt-4.1",
+                "--openai-api-key-env",
+                "LOLA_OPENAI_KEY",
+            ]
+        )
+
+        parser = build_intent_parser(args)
+
+        self.assertIsInstance(parser, OpenAIIntentParser)
+        self.assertEqual(parser._config.model, "gpt-4.1")
+        self.assertEqual(parser._config.api_key_env, "LOLA_OPENAI_KEY")
 
     def test_ollama_timeout_default_is_long_enough_for_local_14b(self):
         args = parse_args([])
