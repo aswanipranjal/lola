@@ -6,7 +6,13 @@ from lola.asr import (
     MoonshineMicASR,
     ParakeetTranscriber,
 )
-from lola.cli import _parse_device, build_asr, build_tool_executor, parse_args
+from lola.cli import (
+    _parse_capture_sample_rate,
+    _parse_device,
+    build_asr,
+    build_tool_executor,
+    parse_args,
+)
 from lola.tools import PeekabooToolExecutor
 
 
@@ -46,6 +52,11 @@ class CliTest(unittest.TestCase):
         self.assertEqual(_parse_device("2"), 2)
         self.assertEqual(_parse_device("MacBook Pro Microphone"), "MacBook Pro Microphone")
         self.assertIsNone(_parse_device(None))
+
+    def test_parses_capture_sample_rate(self):
+        self.assertIsNone(_parse_capture_sample_rate("auto"))
+        self.assertIsNone(_parse_capture_sample_rate("native"))
+        self.assertEqual(_parse_capture_sample_rate("48000"), 48_000)
 
     def test_parses_moonshine_streaming_flags(self):
         args = parse_args(
@@ -99,6 +110,7 @@ class CliTest(unittest.TestCase):
         self.assertIsInstance(asr, MicrophoneASR)
         self.assertIsInstance(asr._transcriber, FasterWhisperTranscriber)
         self.assertEqual(asr._config.device, 0)
+        self.assertIsNone(asr._config.capture_sample_rate)
         self.assertEqual(asr._transcriber._config.model_size, "base")
         self.assertEqual(asr._transcriber._config.device, "cpu")
         self.assertEqual(asr._transcriber._config.compute_type, "int8")
@@ -122,6 +134,24 @@ class CliTest(unittest.TestCase):
         self.assertIsInstance(asr, MicrophoneASR)
         self.assertIsInstance(asr._transcriber, FasterWhisperTranscriber)
         self.assertFalse(asr._transcriber._config.vad_filter)
+
+    def test_builds_mic_asr_with_explicit_capture_sample_rate(self):
+        args = parse_args(
+            [
+                "--input",
+                "mic",
+                "--asr-provider",
+                "faster-whisper",
+                "--capture-sample-rate",
+                "48000",
+            ]
+        )
+
+        asr = build_asr(args)
+
+        self.assertIsInstance(asr, MicrophoneASR)
+        self.assertEqual(asr._config.sample_rate, 16_000)
+        self.assertEqual(asr._config.capture_sample_rate, 48_000)
 
     def test_builds_moonshine_streaming_mic_asr(self):
         args = parse_args(

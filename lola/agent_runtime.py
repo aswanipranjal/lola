@@ -105,26 +105,45 @@ class AgentRuntime:
     def _run_agent_loop(self, segment: SpeechSegment) -> ToolResult | None:
         executed: list[str] = []
         last_result: ToolResult | None = None
+        pending_steps: list[dict[str, Any]] = []
         for step_index in range(self._max_steps):
             self._set_planner_context(
                 active_request=segment.text,
                 step_index=step_index + 1,
                 max_steps=self._max_steps,
+                pending_steps=pending_steps,
             )
 
             intent = self._planner.parse(segment)
             if intent is None:
+                pending_result = self._execute_pending_step(pending_steps)
+                if pending_result is not None:
+                    result, tool_name = pending_result
+                    executed.append(tool_name)
+                    last_result = result
+                    if not result.ok:
+                        return _summarize_loop_result(result, executed)
+                    continue
                 if last_result is not None:
                     return _summarize_loop_result(last_result, executed)
                 self._log(f"ignored: {segment.text}")
                 return None
 
             if self._is_stop_intent(intent):
+                pending_result = self._execute_pending_step(pending_steps)
+                if pending_result is not None:
+                    result, tool_name = pending_result
+                    executed.append(tool_name)
+                    last_result = result
+                    if not result.ok:
+                        return _summarize_loop_result(result, executed)
+                    continue
                 if last_result is not None:
                     return _summarize_loop_result(last_result, executed)
                 return self.handle_intent(intent)
 
             executable_intent = _first_step_intent(intent) if self._max_steps > 1 else intent
+            pending_steps = _safe_pending_steps_after(executable_intent, _remaining_steps(intent))
             result = self.handle_intent(executable_intent)
             executed.extend(_intent_tool_names(executable_intent))
             last_result = result
@@ -136,6 +155,30 @@ class AgentRuntime:
         if last_result is None:
             return ToolResult(ok=False, message="unknown command")
         return _summarize_loop_result(last_result, executed)
+
+    def _execute_pending_step(
+        self,
+        pending_steps: list[dict[str, Any]],
+    ) -> tuple[ToolResult, str] | None:
+        if not pending_steps:
+            return None
+        step = pending_steps.pop(0)
+        tool = step.get("tool")
+        args = step.get("args")
+        if not isinstance(tool, str) or not isinstance(args, dict):
+            return None
+        intent = Intent(
+            name="tool_plan",
+            slots={
+                "intent": "pending_tool_step",
+                "confidence": 1.0,
+                "steps": [{"tool": tool, "args": args}],
+                "needs_confirmation": False,
+                "clarifying_question": None,
+                "continued_from_prior_plan": True,
+            },
+        )
+        return self.handle_intent(intent), tool
 
     def _execute_intent(self, intent: Intent) -> ToolResult:
         if intent.name == "unknown":
@@ -155,6 +198,7 @@ class AgentRuntime:
         active_request: str | None = None,
         step_index: int | None = None,
         max_steps: int | None = None,
+        pending_steps: list[dict[str, Any]] | None = None,
     ) -> None:
         set_context = getattr(self._planner, "set_context", None)
         if callable(set_context):
@@ -165,6 +209,7 @@ class AgentRuntime:
                     "remaining_goal": active_request,
                     "step_index": step_index,
                     "max_steps": max_steps,
+                    "pending_steps": list(pending_steps or []),
                     "instruction": (
                         "Choose only the next single tool step. Use recent tool "
                         "results and observations to decide whether the remaining_goal "
@@ -174,7 +219,9 @@ class AgentRuntime:
                         "when the active request also asks to click, play, search, type, "
                         "select, or otherwise operate inside that app. If an app was "
                         "just opened for a UI task and there is no recent "
-                        "peekaboo_observation for it, choose observe_screen for that app next."
+                        "peekaboo_observation for it, choose observe_screen for that app next. "
+                        "If pending_steps are present, they came from a previously valid "
+                        "plan and may be used as simple continuation actions after a click."
                     ),
                     "completion_rule": (
                         "A request like 'open Spotify and play In The End' is not complete "
@@ -202,6 +249,36 @@ def _first_step_intent(intent: Intent) -> Intent:
     slots["steps"] = [steps[0]]
     slots["truncated_for_agent_loop"] = True
     return Intent(name=intent.name, slots=slots, raw_text=intent.raw_text)
+
+
+def _remaining_steps(intent: Intent) -> tuple[dict[str, Any], ...]:
+    steps = _intent_steps(intent)
+    if len(steps) <= 1:
+        return ()
+    return steps[1:]
+
+
+def _safe_pending_steps_after(
+    executable_intent: Intent,
+    remaining_steps: tuple[dict[str, Any], ...],
+) -> list[dict[str, Any]]:
+    if not remaining_steps:
+        return []
+    tool_names = _intent_tool_names(executable_intent)
+    if not tool_names:
+        return []
+    first_tool = tool_names[0]
+    if first_tool not in {"click", "click_ui", "type_text"}:
+        return []
+
+    safe_steps: list[dict[str, Any]] = []
+    for step in remaining_steps:
+        tool = step.get("tool")
+        args = step.get("args")
+        if tool not in {"type_text", "press_hotkey"} or not isinstance(args, dict):
+            break
+        safe_steps.append({"tool": tool, "args": args})
+    return safe_steps
 
 
 def _intent_tool_names(intent: Intent) -> list[str]:

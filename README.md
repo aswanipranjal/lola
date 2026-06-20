@@ -240,6 +240,20 @@ commands are not emitted, lower the VAD thresholds:
 uv run lola --input mic --debug-audio --start-threshold 0.005 --stop-threshold 0.003
 ```
 
+Some macOS input devices, including the built-in MacBook microphone, run
+natively at 48 kHz. Lola's `MicrophoneASR` paths now open the selected device
+at its native/default capture rate by default and resample internally to the
+16 kHz audio expected by faster-whisper, Parakeet, and Sherpa. With
+`--debug-audio`, Lola prints both rates:
+
+```bash
+uv run lola --input mic --asr-provider faster-whisper \
+  --device 2 --capture-sample-rate auto --debug-audio
+```
+
+Use `--capture-sample-rate 48000` to force the capture rate explicitly. Keep
+`--sample-rate 16000` unless the ASR provider requires something else.
+
 For noisy rooms on the faster-whisper path, Lola defaults to adaptive VAD. It
 estimates the idle noise floor and starts recording only when the current RMS
 rises above a multiplier:

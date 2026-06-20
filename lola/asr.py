@@ -63,6 +63,7 @@ class StaticASR:
 @dataclass(frozen=True)
 class MicrophoneConfig:
     sample_rate: int = 16_000
+    capture_sample_rate: int | None = None
     block_ms: int = 30
     start_threshold: float = 0.015
     stop_threshold: float = 0.010
@@ -82,6 +83,14 @@ class MicrophoneConfig:
     @property
     def block_size(self) -> int:
         return int(self.sample_rate * self.block_ms / 1000)
+
+    @property
+    def effective_capture_sample_rate(self) -> int:
+        return self.capture_sample_rate or self.sample_rate
+
+    @property
+    def capture_block_size(self) -> int:
+        return int(self.effective_capture_sample_rate * self.block_ms / 1000)
 
     @property
     def silence_blocks(self) -> int:
@@ -952,9 +961,17 @@ def _sounddevice_blocks(config: MicrophoneConfig) -> Iterator[Iterable[float]]:
         ) from exc
 
     devices = sd.query_devices()
+    capture_sample_rate = _resolve_capture_sample_rate(sd, config)
+    capture_block_size = int(capture_sample_rate * config.block_ms / 1000)
     if config.debug_audio:
         print(f"audio: opening input stream device={config.device!r}")
-        print(f"audio: sample_rate={config.sample_rate} block_size={config.block_size}")
+        print(
+            "audio: "
+            f"capture_sample_rate={capture_sample_rate} "
+            f"capture_block_size={capture_block_size} "
+            f"processing_sample_rate={config.sample_rate} "
+            f"processing_block_size={config.block_size}"
+        )
         print_input_devices(devices)
 
     audio_queue: queue.Queue[Iterable[float]] = queue.Queue()
@@ -962,11 +979,20 @@ def _sounddevice_blocks(config: MicrophoneConfig) -> Iterator[Iterable[float]]:
     def callback(indata, frames, time_info, status) -> None:  # noqa: ANN001
         if status:
             print(f"audio warning: {status}")
-        audio_queue.put(tuple(_flatten(indata)))
+        samples = tuple(_flatten(indata))
+        if capture_sample_rate != config.sample_rate:
+            samples = tuple(
+                _resample_linear(
+                    samples,
+                    source_rate=capture_sample_rate,
+                    target_rate=config.sample_rate,
+                )
+            )
+        audio_queue.put(samples)
 
     with sd.InputStream(
-        samplerate=config.sample_rate,
-        blocksize=config.block_size,
+        samplerate=capture_sample_rate,
+        blocksize=capture_block_size,
         channels=1,
         dtype="float32",
         device=config.device,
@@ -979,6 +1005,47 @@ def _sounddevice_blocks(config: MicrophoneConfig) -> Iterator[Iterable[float]]:
                 yield audio_queue.get(timeout=0.5)
             except queue.Empty:
                 time.sleep(0.01)
+
+
+def _resolve_capture_sample_rate(sd: Any, config: MicrophoneConfig) -> int:
+    if config.capture_sample_rate:
+        return config.capture_sample_rate
+    try:
+        device = sd.query_devices(config.device, "input")
+    except Exception:
+        return config.sample_rate
+    default_sample_rate = device.get("default_samplerate") if isinstance(device, dict) else None
+    if isinstance(default_sample_rate, int | float) and default_sample_rate > 0:
+        return int(round(default_sample_rate))
+    return config.sample_rate
+
+
+def _resample_linear(
+    samples: Iterable[float],
+    *,
+    source_rate: int,
+    target_rate: int,
+) -> tuple[float, ...]:
+    values = tuple(_flatten(samples))
+    if source_rate == target_rate or not values:
+        return values
+    if source_rate <= 0 or target_rate <= 0:
+        raise ValueError("sample rates must be positive")
+
+    output_length = max(1, int(round(len(values) * target_rate / source_rate)))
+    if output_length == 1:
+        return (values[0],)
+
+    ratio = source_rate / target_rate
+    result: list[float] = []
+    last_index = len(values) - 1
+    for index in range(output_length):
+        position = index * ratio
+        left = min(last_index, int(math.floor(position)))
+        right = min(last_index, left + 1)
+        fraction = position - left
+        result.append(values[left] * (1.0 - fraction) + values[right] * fraction)
+    return tuple(result)
 
 
 def rms(samples: Iterable[float]) -> float:

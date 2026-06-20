@@ -139,8 +139,8 @@ DEFAULT_TOOL_REGISTRY = ToolRegistry(
             name="observe_screen",
             description=(
                 "Capture the current UI state with Peekaboo and return visible labels, "
-                "roles, and a snapshot id. Use before clicking when the visible target "
-                "is not already known."
+                "roles, a snapshot id, and ranked relevant_elements for the active "
+                "request. Use before clicking when the visible target is not already known."
             ),
             args_schema={
                 "type": "object",

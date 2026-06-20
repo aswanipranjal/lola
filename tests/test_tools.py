@@ -357,6 +357,55 @@ class PeekabooToolExecutorTest(unittest.TestCase):
             ],
         )
 
+    def test_click_ui_compacts_peekaboo_json_result_for_context(self):
+        click = (
+            "peekaboo",
+            "click",
+            "--on",
+            "elem_24",
+            "--foreground",
+            "--json",
+        )
+        runner = FakeRunner(
+            responses={
+                click: json.dumps(
+                    {
+                        "success": True,
+                        "debug_logs": ["very noisy internal log"],
+                        "data": {
+                            "targetApp": "WhatsApp",
+                            "clickedElement": (
+                                "Button: Your message, whats happening, "
+                                "20Juneat11:53 PM, Sent to Pallavi, Delivered, Pinned"
+                            ),
+                            "targetPoint": {
+                                "elementId": "elem_24",
+                                "snapshotId": "snap-1",
+                            },
+                        },
+                    }
+                ).encode("utf-8")
+            }
+        )
+        executor = PeekabooToolExecutor(run_command=runner)
+
+        result = executor.execute(
+            Intent(
+                name="click_ui",
+                raw_text="open whatsapp and send Hi to Pallavi",
+                slots={"element_id": "elem_24"},
+            )
+        )
+
+        self.assertTrue(result.ok)
+        payload = json.loads(result.message)
+        self.assertEqual(payload["type"], "peekaboo_action")
+        self.assertEqual(payload["action"], "click_ui")
+        self.assertEqual(payload["clicked_element"], "Sent to Pallavi")
+        self.assertEqual(payload["element_id"], "elem_24")
+        self.assertEqual(payload["snapshot"], "snap-1")
+        self.assertNotIn("debug_logs", payload)
+
     def test_click_ui_retries_by_target_when_snapshot_is_stale(self):
         stale = (
             b'{"success":false,"error":{"code":"SNAPSHOT_STALE",'
@@ -445,6 +494,64 @@ class PeekabooToolExecutorTest(unittest.TestCase):
             [element["label"] for element in payload["elements"]],
             ["New tab", "Address and search bar"],
         )
+        self.assertIn("relevant_elements", payload)
+
+    def test_observe_screen_ranks_and_compresses_relevant_elements(self):
+        command = ("peekaboo", "see", "--json", "--app", "WhatsApp")
+        runner = FakeRunner(
+            responses={
+                command: json.dumps(
+                    {
+                        "snapshot_id": "snap-whatsapp",
+                        "elements": [
+                            {
+                                "id": "elem_16",
+                                "label": "\u200eNew Chat",
+                                "role": "button",
+                                "bounds": {"x": 401, "y": 43, "width": 32, "height": 32},
+                            },
+                            {
+                                "id": "elem_21",
+                                "label": (
+                                    "\u200eYour message, keshav@aiboomi.org, "
+                                    "20Juneat10:59 PM, \u200eSent to Nelson, "
+                                    "\u200eSent, \u200ePinned"
+                                ),
+                                "role": "button",
+                                "bounds": {"x": 68, "y": 125, "width": 375, "height": 68},
+                            },
+                            {
+                                "id": "elem_22",
+                                "label": (
+                                    "\u200eYour message, whats happening, "
+                                    "20Juneat11:53 PM, \u200eSent to Pallavi, "
+                                    "\u200eDelivered, \u200ePinned"
+                                ),
+                                "role": "button",
+                                "bounds": {"x": 68, "y": 193, "width": 375, "height": 68},
+                            },
+                        ],
+                    }
+                ).encode("utf-8")
+            }
+        )
+        executor = PeekabooToolExecutor(run_command=runner)
+
+        result = executor.execute(
+            Intent(
+                name="tool_plan",
+                raw_text="open whatsapp and text hi to pallavi",
+                slots={"steps": [{"tool": "observe_screen", "args": {"app": "WhatsApp"}}]},
+            )
+        )
+
+        self.assertTrue(result.ok)
+        payload = json.loads(result.message)
+        self.assertEqual(payload["snapshot"], "snap-whatsapp")
+        self.assertEqual(payload["relevant_elements"][0]["id"], "elem_22")
+        self.assertEqual(payload["relevant_elements"][0]["label"], "Sent to Pallavi")
+        self.assertEqual(payload["relevant_elements"][0]["matched_terms"], ["pallavi"])
+        self.assertNotIn("whats happening", payload["relevant_elements"][0]["label"])
 
     def test_observe_screen_launches_app_and_retries_when_window_is_missing(self):
         observe = ("peekaboo", "see", "--json", "--app", "Brave Browser")

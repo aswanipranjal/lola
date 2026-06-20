@@ -102,9 +102,49 @@ uv run lola --input mic --asr-provider moonshine \
   --device 0
 ```
 
-`observe_screen` returns compact structured JSON with a Peekaboo snapshot id
-and visible elements. The planner prompt tells the model to prefer
-`click_ui(element_id=..., snapshot=...)` after observation.
+`observe_screen` returns compact structured JSON with a Peekaboo snapshot id,
+ranked relevant elements, and a smaller fallback element list. The executor
+ranks visible elements against the active transcript before returning them to
+the planner:
+
+```json
+{
+  "type": "peekaboo_observation",
+  "snapshot": "snap-1",
+  "app": "WhatsApp",
+  "query": "open whatsapp and text hi to pallavi",
+  "relevant_elements": [
+    {
+      "label": "Sent to Pallavi",
+      "id": "elem_22",
+      "role": "button",
+      "matched_terms": ["pallavi"]
+    }
+  ],
+  "elements": []
+}
+```
+
+The planner prompt tells the model to prefer `relevant_elements` before the
+broader `elements` list, and to use `click_ui(element_id=..., snapshot=...)`
+after observation when an exact element id is available.
+
+Peekaboo action results are also compacted before entering planner context.
+For example, a successful click becomes a small `peekaboo_action` summary with
+the clicked element, app, element id, and snapshot instead of the full Peekaboo
+debug payload.
+
+In multi-step mode Lola still replans after visual actions. If the model had
+already returned a valid continuation such as:
+
+```text
+click_ui(contact) -> type_text("Hi") -> press_hotkey("enter")
+```
+
+and the next planner call fails or returns `unknown`, the runtime may continue
+only the safe pending non-visual steps: `type_text` and `press_hotkey`. It does
+not continue pending `click_ui` steps, because those should be based on a fresh
+screen observation.
 
 Use `--debug-intent` while tuning. Lola prints the raw Ollama plan before
 validation/execution, which makes it easier to distinguish planner issues from

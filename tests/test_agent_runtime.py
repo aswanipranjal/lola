@@ -171,6 +171,75 @@ class AgentRuntimeTest(unittest.TestCase):
         self.assertEqual(len(executor.intents), 1)
         self.assertEqual(executor.intents[0].slots["steps"], [{"tool": "open_app", "args": {"app": "Spotify"}}])
 
+    def test_multi_step_loop_continues_safe_pending_steps_when_replan_fails(self):
+        planner = FakePlanner(
+            [
+                Intent(
+                    name="tool_plan",
+                    slots={
+                        "steps": [
+                            {"tool": "click_ui", "args": {"element_id": "elem_24"}},
+                            {"tool": "type_text", "args": {"text": "Hi"}},
+                            {"tool": "press_hotkey", "args": {"keys": "enter"}},
+                        ],
+                        "needs_confirmation": False,
+                    },
+                    raw_text="open whatsapp and send Hi to Pallavi",
+                ),
+                Intent(name="unknown", raw_text="open whatsapp and send Hi to Pallavi"),
+                Intent(name="unknown", raw_text="open whatsapp and send Hi to Pallavi"),
+            ]
+        )
+        executor = FakeExecutor(messages=["clicked Pallavi", "typed text", "pressed enter"])
+        runtime = AgentRuntime(
+            planner=planner,
+            tools=executor,
+            max_steps=4,
+            log=lambda _: None,
+        )
+
+        result = runtime.handle_segment(SpeechSegment("open whatsapp and send Hi to Pallavi"))
+
+        self.assertIsNotNone(result)
+        assert result is not None
+        self.assertTrue(result.ok)
+        self.assertEqual(
+            [intent.slots["steps"][0]["tool"] for intent in executor.intents],
+            ["click_ui", "type_text", "press_hotkey"],
+        )
+        self.assertIn("agent ran: click_ui -> type_text -> press_hotkey", result.message)
+
+    def test_multi_step_loop_does_not_continue_pending_clicks(self):
+        planner = FakePlanner(
+            [
+                Intent(
+                    name="tool_plan",
+                    slots={
+                        "steps": [
+                            {"tool": "click_ui", "args": {"element_id": "elem_1"}},
+                            {"tool": "click_ui", "args": {"element_id": "elem_2"}},
+                        ],
+                        "needs_confirmation": False,
+                    },
+                    raw_text="click through a UI",
+                ),
+                Intent(name="unknown", raw_text="click through a UI"),
+            ]
+        )
+        executor = FakeExecutor(messages=["clicked first"])
+        runtime = AgentRuntime(
+            planner=planner,
+            tools=executor,
+            max_steps=3,
+            log=lambda _: None,
+        )
+
+        result = runtime.handle_segment(SpeechSegment("click through a UI"))
+
+        self.assertIsNotNone(result)
+        self.assertEqual(len(executor.intents), 1)
+        self.assertEqual(executor.intents[0].slots["steps"], [{"tool": "click_ui", "args": {"element_id": "elem_1"}}])
+
 
 if __name__ == "__main__":
     unittest.main()

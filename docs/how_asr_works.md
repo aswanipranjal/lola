@@ -21,8 +21,10 @@
   - Lower sample rate means less CPU and less data than 44.1/48 kHz.
   - Whisper/faster-whisper, Sherpa, Moonshine-style ASR paths commonly consume 16 kHz speech audio.
 
-  Your Mac mic may physically run at 48 kHz, but sounddevice.InputStream(samplerate=16000) asks CoreAudio/
-  PortAudio to give us resampled 16 kHz audio.
+  Your Mac mic may physically run at 48 kHz. Lola can now open the selected
+  input device at that native capture rate and resample the audio blocks to
+  16 kHz before VAD/ASR. In this split, `capture_sample_rate` describes the
+  hardware stream and `sample_rate` describes the processing rate sent to ASR.
 
   Blocks
 

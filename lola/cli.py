@@ -138,6 +138,7 @@ def build_asr(args: argparse.Namespace):
 def build_microphone_config(args: argparse.Namespace) -> MicrophoneConfig:
     return MicrophoneConfig(
         sample_rate=args.sample_rate,
+        capture_sample_rate=_parse_capture_sample_rate(args.capture_sample_rate),
         block_ms=args.block_ms,
         start_threshold=args.start_threshold,
         stop_threshold=args.stop_threshold,
@@ -284,6 +285,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--min-speech-ms", type=int, default=250)
     parser.add_argument("--max-utterance-ms", type=int, default=12_000)
     parser.add_argument("--device", help="sounddevice input device index or name.")
+    parser.add_argument(
+        "--capture-sample-rate",
+        default="auto",
+        help=(
+            "Input device sample rate. Use 'auto' to open the selected device at "
+            "its default/native rate and resample to --sample-rate for ASR."
+        ),
+    )
     parser.add_argument("--model", default="base", help="faster-whisper model size or path.")
     parser.add_argument("--model-device", default="cpu", help="faster-whisper device.")
     parser.add_argument("--compute-type", default="int8", help="faster-whisper compute type.")
@@ -428,6 +437,15 @@ def _parse_device(device: str | None) -> int | str | None:
     if stripped.isdecimal():
         return int(stripped)
     return device
+
+
+def _parse_capture_sample_rate(value: str | None) -> int | None:
+    if value is None:
+        return None
+    stripped = value.strip().casefold()
+    if stripped in {"", "auto", "default", "native"}:
+        return None
+    return int(stripped)
 
 
 if __name__ == "__main__":

@@ -18,6 +18,8 @@ from lola.asr import (
     SherpaStreamingASR,
     SpectralNoiseReducer,
     UtteranceSegmenter,
+    _resolve_capture_sample_rate,
+    _resample_linear,
 )
 from lola.events import AudioUtterance
 
@@ -94,6 +96,29 @@ class MicrophoneASRTest(unittest.TestCase):
 
         self.assertEqual(len(segments), 1)
         self.assertEqual(segments[0].text, "lola open safari")
+
+    def test_resamples_capture_blocks_to_processing_rate(self):
+        samples = tuple(float(index) for index in range(12))
+
+        resampled = _resample_linear(samples, source_rate=48_000, target_rate=16_000)
+
+        self.assertEqual(resampled, (0.0, 3.0, 6.0, 9.0))
+
+    def test_resolves_native_capture_sample_rate_from_device_default(self):
+        class FakeSoundDevice:
+            def query_devices(self, device, kind):
+                self.request = (device, kind)
+                return {"default_samplerate": 48_000.0}
+
+        sd = FakeSoundDevice()
+
+        sample_rate = _resolve_capture_sample_rate(
+            sd,
+            MicrophoneConfig(sample_rate=16_000, device=2),
+        )
+
+        self.assertEqual(sample_rate, 48_000)
+        self.assertEqual(sd.request, (2, "input"))
 
 
 class SpectralNoiseReducerTest(unittest.TestCase):

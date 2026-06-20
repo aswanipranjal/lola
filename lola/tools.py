@@ -3,12 +3,47 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 from collections.abc import Callable, Sequence
 from typing import Any, Protocol
 from urllib.parse import urlparse
 
 from .events import Intent, ToolResult
+
+
+_GENERIC_UI_LABELS = {
+    "button",
+    "group",
+    "image",
+    "link",
+    "menu item",
+    "other",
+    "text",
+}
+
+_QUERY_STOPWORDS = {
+    "a",
+    "an",
+    "and",
+    "app",
+    "can",
+    "could",
+    "for",
+    "from",
+    "in",
+    "it",
+    "me",
+    "my",
+    "of",
+    "on",
+    "open",
+    "please",
+    "the",
+    "to",
+    "with",
+    "you",
+}
 
 
 class ToolExecutor(Protocol):
@@ -246,7 +281,7 @@ class PeekabooToolExecutor:
         return ToolResult(ok=False, message=f"unknown tool: {tool}", intent=intent)
 
     def _open_app(self, app: str, intent: Intent) -> ToolResult:
-        return self._invoke(
+        result = self._invoke(
             [
                 "peekaboo",
                 "app",
@@ -258,6 +293,7 @@ class PeekabooToolExecutor:
             intent,
             success=f"opened {app}",
         )
+        return _compact_peekaboo_action_result(result, action="open_app", query=intent.raw_text)
 
     def _open_url(
         self,
@@ -297,7 +333,11 @@ class PeekabooToolExecutor:
             return result
         return ToolResult(
             ok=True,
-            message=_summarize_peekaboo_observation(observation),
+            message=_summarize_peekaboo_observation(
+                observation,
+                query=intent.raw_text,
+                app=app,
+            ),
             intent=intent,
         )
 
@@ -331,20 +371,22 @@ class PeekabooToolExecutor:
             if app:
                 retry.extend(["--app", _resolve_app(app)])
             retry.extend(["--foreground", "--json"])
-            return self._invoke(retry, intent, success=f"clicked {target}")
-        return result
+            result = self._invoke(retry, intent, success=f"clicked {target}")
+        return _compact_peekaboo_action_result(result, action="click_ui", query=intent.raw_text)
 
     def _hotkey(self, keys: str, intent: Intent, *, app: str | None) -> ToolResult:
         argv = ["peekaboo", "hotkey", keys, "--foreground", "--json"]
         if app:
             argv.extend(["--app", _resolve_app(app)])
-        return self._invoke(argv, intent, success=f"pressed hotkey {keys}")
+        result = self._invoke(argv, intent, success=f"pressed hotkey {keys}")
+        return _compact_peekaboo_action_result(result, action="press_hotkey", query=intent.raw_text)
 
     def _paste(self, text: str, intent: Intent, *, app: str | None, success: str) -> ToolResult:
         argv = ["peekaboo", "paste", "--text", text, "--foreground", "--json"]
         if app:
             argv.extend(["--app", _resolve_app(app)])
-        return self._invoke(argv, intent, success=success)
+        result = self._invoke(argv, intent, success=success)
+        return _compact_peekaboo_action_result(result, action="type_text", query=intent.raw_text)
 
     def _open_obsidian_note(self, text: str | None, intent: Intent) -> ToolResult:
         opened = self._open_app("Obsidian", intent)
@@ -510,12 +552,38 @@ def _peekaboo_error_code(message: str) -> str | None:
     return code if isinstance(code, str) else None
 
 
-def _summarize_peekaboo_observation(observation: Any) -> str:
+def _summarize_peekaboo_observation(
+    observation: Any,
+    *,
+    query: str | None = None,
+    app: str | None = None,
+) -> str:
     snapshot = _find_first_key(observation, ("snapshot_id", "snapshotId", "snapshot", "id"))
-    elements = _collect_ui_elements(observation, limit=30)
+    raw_elements = _collect_ui_elements(observation, limit=80)
+    query_tokens = _query_tokens(query or "")
+    ranked_elements = _rank_ui_elements(raw_elements, query_tokens)
+    elements = [
+        _compress_ui_element(element, query_tokens)
+        for element in ranked_elements[:20]
+        if _should_keep_element(element)
+    ]
+    relevant_elements = [
+        _compress_ui_element(element, query_tokens)
+        for element in ranked_elements
+        if element.get("_score", 0) > 0
+    ][:8]
     payload: dict[str, Any] = {
         "type": "peekaboo_observation",
         "snapshot": snapshot if isinstance(snapshot, str) and snapshot else None,
+        "app": app,
+        "query": query,
+        "compression": {
+            "input_elements": len(raw_elements),
+            "returned_elements": len(elements),
+            "relevant_elements": len(relevant_elements),
+            "ranking": "query-token overlap, role priority, and visible-control usefulness",
+        },
+        "relevant_elements": relevant_elements,
         "elements": elements,
     }
     return json.dumps(payload, ensure_ascii=True, separators=(",", ":"))
@@ -531,6 +599,56 @@ def _summarize_peekaboo_observation_for_log(observation: Any) -> str:
     if labels:
         parts.append("visible=" + ", ".join(labels))
     return "; ".join(parts)
+
+
+def _compact_peekaboo_action_result(
+    result: ToolResult,
+    *,
+    action: str,
+    query: str | None = None,
+) -> ToolResult:
+    if not result.ok:
+        return result
+    payload = _parse_json_output(result.message)
+    if not isinstance(payload, dict):
+        return result
+
+    data = payload.get("data")
+    if not isinstance(data, dict):
+        data = {}
+
+    query_tokens = _query_tokens(query or "")
+    compact: dict[str, Any] = {
+        "type": "peekaboo_action",
+        "action": action,
+        "success": bool(payload.get("success", True)),
+    }
+
+    app = data.get("targetApp") or data.get("app_name")
+    if isinstance(app, str) and app:
+        compact["app"] = app
+    app_action = data.get("action")
+    if isinstance(app_action, str) and app_action:
+        compact["app_action"] = app_action
+
+    clicked_element = data.get("clickedElement")
+    if isinstance(clicked_element, str) and clicked_element:
+        compact["clicked_element"] = _compress_label(clicked_element, query_tokens)
+
+    target_point = data.get("targetPoint")
+    if isinstance(target_point, dict):
+        element_id = target_point.get("elementId")
+        snapshot_id = target_point.get("snapshotId")
+        if isinstance(element_id, str) and element_id:
+            compact["element_id"] = element_id
+        if isinstance(snapshot_id, str) and snapshot_id:
+            compact["snapshot"] = snapshot_id
+
+    return ToolResult(
+        ok=result.ok,
+        message=json.dumps(compact, ensure_ascii=True, separators=(",", ":")),
+        intent=result.intent,
+    )
 
 
 def _find_first_key(value: Any, keys: tuple[str, ...]) -> Any:
@@ -578,11 +696,14 @@ def _collect_ui_elements(value: Any, *, limit: int) -> list[dict[str, Any]]:
             item["role"] = role
         bounds = element.get("bounds") or element.get("frame")
         if isinstance(bounds, dict):
-            item["bounds"] = {
+            clean_bounds = {
                 key: bounds[key]
                 for key in ("x", "y", "width", "height")
                 if isinstance(bounds.get(key), int | float)
             }
+            if _is_zero_sized_bounds(clean_bounds):
+                continue
+            item["bounds"] = clean_bounds
         if not element_id and "role" not in item and "bounds" not in item:
             continue
         identity = (element_id, label)
@@ -595,15 +716,151 @@ def _collect_ui_elements(value: Any, *, limit: int) -> list[dict[str, Any]]:
     return elements
 
 
+def _rank_ui_elements(
+    elements: list[dict[str, Any]],
+    query_tokens: set[str],
+) -> list[dict[str, Any]]:
+    ranked: list[dict[str, Any]] = []
+    for index, element in enumerate(elements):
+        item = dict(element)
+        label = str(item.get("label", ""))
+        label_tokens = _label_tokens(label)
+        matched = sorted(token for token in query_tokens if token in label_tokens)
+        fuzzy_matched = sorted(
+            token for token in query_tokens if token not in matched and token in label.casefold()
+        )
+
+        score = 0
+        score += len(matched) * 10
+        score += len(fuzzy_matched) * 4
+        role = str(item.get("role", "")).casefold()
+        if role in {"button", "textfield", "text field", "searchfield", "search field"}:
+            score += 2
+        if role in {"menu", "menuitem", "menu item"}:
+            score += 1
+        if _is_generic_label(label) and score == 0:
+            score -= 2
+        if item.get("id"):
+            score += 1
+        item["_score"] = score
+        item["_order"] = index
+        if matched or fuzzy_matched:
+            item["_matched_terms"] = matched + fuzzy_matched
+        ranked.append(item)
+
+    return sorted(
+        ranked,
+        key=lambda element: (-int(element.get("_score", 0)), int(element.get("_order", 0))),
+    )
+
+
+def _compress_ui_element(
+    element: dict[str, Any],
+    query_tokens: set[str],
+) -> dict[str, Any]:
+    compressed: dict[str, Any] = {"label": _compress_label(str(element["label"]), query_tokens)}
+    for key in ("id", "role", "bounds"):
+        if key in element:
+            compressed[key] = element[key]
+    matched_terms = element.get("_matched_terms")
+    if isinstance(matched_terms, list) and matched_terms:
+        compressed["matched_terms"] = [
+            term for term in matched_terms if isinstance(term, str)
+        ][:5]
+    score = element.get("_score")
+    if isinstance(score, int | float) and score > 0:
+        compressed["score"] = score
+    return compressed
+
+
+def _compress_label(label: str, query_tokens: set[str], *, max_length: int = 140) -> str:
+    clean = _clean_label_text(label)
+    parts = [part.strip() for part in clean.split(",") if part.strip()]
+    matching_parts = [
+        part
+        for part in parts
+        if any(token in part.casefold() for token in query_tokens)
+    ]
+    if matching_parts and (len(parts) > 3 or len(clean) > max_length):
+        joined = ", ".join(matching_parts[:3])
+        if len(joined) <= max_length:
+            return joined
+        clean = joined
+
+    if len(clean) <= max_length:
+        return clean
+
+    first_match = _first_token_position(clean, query_tokens)
+    if first_match is None:
+        return clean[: max_length - 1].rstrip() + "..."
+
+    start = max(0, first_match - 40)
+    end = min(len(clean), start + max_length - 3)
+    window = clean[start:end].strip()
+    if start > 0:
+        window = "..." + window
+    if end < len(clean):
+        window = window.rstrip() + "..."
+    return window
+
+
+def _should_keep_element(element: dict[str, Any]) -> bool:
+    score = element.get("_score", 0)
+    if isinstance(score, int | float) and score > 0:
+        return True
+    return not _is_generic_label(str(element.get("label", "")))
+
+
+def _query_tokens(query: str) -> set[str]:
+    return {
+        token
+        for token in re.findall(r"[A-Za-z0-9]+", query.casefold())
+        if len(token) >= 3 and token not in _QUERY_STOPWORDS
+    }
+
+
+def _label_tokens(label: str) -> set[str]:
+    return set(re.findall(r"[A-Za-z0-9]+", label.casefold()))
+
+
+def _is_generic_label(label: str) -> bool:
+    return _clean_label_text(label).casefold() in _GENERIC_UI_LABELS
+
+
+def _is_zero_sized_bounds(bounds: dict[str, Any]) -> bool:
+    width = bounds.get("width")
+    height = bounds.get("height")
+    return isinstance(width, int | float) and isinstance(height, int | float) and (
+        width <= 0 or height <= 0
+    )
+
+
+def _first_token_position(label: str, query_tokens: set[str]) -> int | None:
+    folded = label.casefold()
+    positions = [folded.find(token) for token in query_tokens if folded.find(token) >= 0]
+    if not positions:
+        return None
+    return min(positions)
+
+
 def _first_clean_string(element: dict[str, Any], keys: tuple[str, ...]) -> str | None:
     for key in keys:
         value = element.get(key)
         if not isinstance(value, str):
             continue
-        cleaned = " ".join(value.split())
+        cleaned = _clean_label_text(value)
         if cleaned:
             return cleaned
     return None
+
+
+def _clean_label_text(value: str) -> str:
+    without_direction_marks = "".join(
+        character
+        for character in value
+        if character not in {"\u200e", "\u200f", "\u202a", "\u202b", "\u202c", "\u202d", "\u202e"}
+    )
+    return " ".join(without_direction_marks.split())
 
 
 def _walk_dicts(value: Any):
