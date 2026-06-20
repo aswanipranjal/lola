@@ -1,0 +1,945 @@
+"""ASR backends and microphone capture.
+
+The console backend is a development stand-in for the real always-on audio
+backend. It lets the rest of the pipeline be exercised before microphone,
+VAD, and model choices are finalized.
+"""
+
+from __future__ import annotations
+
+import math
+import queue
+import time
+from collections.abc import Callable, Iterable, Iterator
+from dataclasses import dataclass
+from typing import Any, Protocol
+
+from .events import AudioUtterance, SpeechSegment
+
+
+class ASRBackend(Protocol):
+    def listen(self) -> Iterator[SpeechSegment]:
+        """Yield final or partial speech segments."""
+
+
+class Transcriber(Protocol):
+    def transcribe(self, utterance: AudioUtterance) -> SpeechSegment | None:
+        """Turn one speech utterance into text."""
+
+
+class ConsoleASR:
+    """Read recognized phrases from stdin, one phrase per line."""
+
+    def listen(self) -> Iterator[SpeechSegment]:
+        while True:
+            try:
+                text = input("heard> ").strip()
+            except EOFError:
+                return
+
+            if not text:
+                continue
+            if text.lower() in {"quit", "exit"}:
+                return
+
+            yield SpeechSegment(text=text, language=None, confidence=None, final=True)
+
+
+class StaticASR:
+    """Deterministic ASR source for tests and demos."""
+
+    def __init__(self, phrases: list[str]) -> None:
+        self._phrases = phrases
+
+    def listen(self) -> Iterator[SpeechSegment]:
+        for phrase in self._phrases:
+            yield SpeechSegment(text=phrase, final=True)
+
+
+@dataclass(frozen=True)
+class MicrophoneConfig:
+    sample_rate: int = 16_000
+    block_ms: int = 30
+    start_threshold: float = 0.015
+    stop_threshold: float = 0.010
+    silence_ms: int = 700
+    min_speech_ms: int = 250
+    max_utterance_ms: int = 12_000
+    device: int | str | None = None
+    debug_audio: bool = False
+    vad_mode: str = "adaptive"
+    noise_multiplier: float = 5.0
+    noise_update_alpha: float = 0.05
+    denoise_mode: str = "off"
+    denoise_strength: float = 1.0
+    denoise_min_gain: float = 0.15
+    noise_profile_ms: int = 1_000
+
+    @property
+    def block_size(self) -> int:
+        return int(self.sample_rate * self.block_ms / 1000)
+
+    @property
+    def silence_blocks(self) -> int:
+        return max(1, math.ceil(self.silence_ms / self.block_ms))
+
+    @property
+    def min_speech_samples(self) -> int:
+        return int(self.sample_rate * self.min_speech_ms / 1000)
+
+    @property
+    def max_utterance_samples(self) -> int:
+        return int(self.sample_rate * self.max_utterance_ms / 1000)
+
+
+@dataclass(frozen=True)
+class VADDecision:
+    rms: float
+    start_threshold: float
+    stop_threshold: float
+    noise_floor: float | None
+    is_start: bool
+    is_speech: bool
+
+
+class AudioPreprocessor(Protocol):
+    def observe_noise(self, samples: Iterable[float]) -> None:
+        """Observe idle-room audio for later cleanup."""
+
+    def process(self, utterance: AudioUtterance) -> AudioUtterance:
+        """Return a cleaned utterance."""
+
+
+class VAD:
+    def analyze(self, samples: Iterable[float], recording: bool) -> VADDecision:
+        """Return speech decisions for an audio block."""
+        raise NotImplementedError
+
+
+class EnergyVAD(VAD):
+    """Small RMS-based VAD for the first microphone MVP."""
+
+    def __init__(self, start_threshold: float, stop_threshold: float) -> None:
+        self._start_threshold = start_threshold
+        self._stop_threshold = stop_threshold
+
+    def analyze(self, samples: Iterable[float], recording: bool) -> VADDecision:
+        level = rms(samples)
+        return VADDecision(
+            rms=level,
+            start_threshold=self._start_threshold,
+            stop_threshold=self._stop_threshold,
+            noise_floor=None,
+            is_start=level >= self._start_threshold,
+            is_speech=level >= self._stop_threshold,
+        )
+
+
+class AdaptiveEnergyVAD(VAD):
+    """RMS VAD with an idle noise floor estimate."""
+
+    def __init__(
+        self,
+        min_start_threshold: float,
+        min_stop_threshold: float,
+        noise_multiplier: float,
+        noise_update_alpha: float,
+    ) -> None:
+        self._min_start_threshold = min_start_threshold
+        self._min_stop_threshold = min_stop_threshold
+        self._noise_multiplier = noise_multiplier
+        self._noise_update_alpha = noise_update_alpha
+        self._noise_floor: float | None = None
+
+    def analyze(self, samples: Iterable[float], recording: bool) -> VADDecision:
+        level = rms(samples)
+        if self._noise_floor is None:
+            self._noise_floor = max(level, 0.00001)
+
+        start_threshold = max(
+            self._min_start_threshold,
+            self._noise_floor * self._noise_multiplier,
+        )
+        stop_threshold = max(
+            self._min_stop_threshold,
+            self._noise_floor * max(1.5, self._noise_multiplier * 0.55),
+        )
+        is_start = level >= start_threshold
+        is_speech = level >= stop_threshold
+
+        if not recording and not is_start:
+            self._noise_floor = _smooth(
+                previous=self._noise_floor,
+                current=max(level, 0.00001),
+                alpha=self._noise_update_alpha,
+            )
+
+        return VADDecision(
+            rms=level,
+            start_threshold=start_threshold,
+            stop_threshold=stop_threshold,
+            noise_floor=self._noise_floor,
+            is_start=is_start,
+            is_speech=is_speech,
+        )
+
+
+class NoOpAudioPreprocessor:
+    def observe_noise(self, samples: Iterable[float]) -> None:
+        return
+
+    def process(self, utterance: AudioUtterance) -> AudioUtterance:
+        return utterance
+
+
+class SpectralNoiseReducer:
+    """Stationary-noise reducer using an idle-room spectral profile."""
+
+    def __init__(
+        self,
+        sample_rate: int,
+        profile_samples: int,
+        strength: float,
+        min_gain: float,
+        debug: bool = False,
+    ) -> None:
+        self._sample_rate = sample_rate
+        self._profile_samples = max(1, profile_samples)
+        self._strength = max(0.0, strength)
+        self._min_gain = min(1.0, max(0.0, min_gain))
+        self._debug = debug
+        self._noise_samples: list[float] = []
+
+    def observe_noise(self, samples: Iterable[float]) -> None:
+        self._noise_samples.extend(_flatten(samples))
+        if len(self._noise_samples) > self._profile_samples:
+            self._noise_samples = self._noise_samples[-self._profile_samples :]
+
+    def process(self, utterance: AudioUtterance) -> AudioUtterance:
+        if len(self._noise_samples) < 256 or len(utterance.samples) < 256:
+            return utterance
+
+        np = _load_numpy()
+        audio = np.asarray(utterance.samples, dtype=np.float32)
+        noise = np.asarray(self._noise_samples, dtype=np.float32)
+        cleaned = _spectral_subtract(
+            np=np,
+            audio=audio,
+            noise=noise,
+            strength=self._strength,
+            min_gain=self._min_gain,
+        )
+        cleaned = _match_rms(np, cleaned, target_rms=max(rms(utterance.samples), 0.001))
+        if self._debug:
+            print(
+                "denoise: spectral "
+                f"noise={len(self._noise_samples) / self._sample_rate:.2f}s "
+                f"rms_in={rms(utterance.samples):.5f} "
+                f"rms_out={rms(cleaned):.5f}"
+            )
+        return AudioUtterance(
+            samples=tuple(float(sample) for sample in cleaned),
+            sample_rate=utterance.sample_rate,
+        )
+
+
+class UtteranceSegmenter:
+    """Convert audio blocks into complete speech utterances."""
+
+    def __init__(
+        self,
+        config: MicrophoneConfig,
+        vad: VAD | None = None,
+        preprocessor: AudioPreprocessor | None = None,
+    ) -> None:
+        self._config = config
+        self._vad = vad or build_vad(config)
+        self._preprocessor = preprocessor or NoOpAudioPreprocessor()
+        self._recording = False
+        self._silence_blocks = 0
+        self._buffer: list[float] = []
+        self._blocks_seen = 0
+        self._last_level_log = 0.0
+
+    def accept(self, block: Iterable[float]) -> AudioUtterance | None:
+        samples = tuple(_flatten(block))
+        if not samples:
+            return None
+
+        decision = self._vad.analyze(samples, recording=self._recording)
+        self._log_level(decision)
+
+        if not self._recording:
+            if not decision.is_start:
+                self._preprocessor.observe_noise(samples)
+                return None
+            self._recording = True
+            self._silence_blocks = 0
+            self._buffer = []
+            if self._config.debug_audio:
+                print(
+                    f"vad: speech started rms={decision.rms:.5f} "
+                    f"start={decision.start_threshold:.5f}"
+                )
+
+        self._buffer.extend(samples)
+
+        if decision.is_speech:
+            self._silence_blocks = 0
+        else:
+            self._silence_blocks += 1
+
+        reached_silence = self._silence_blocks >= self._config.silence_blocks
+        reached_limit = len(self._buffer) >= self._config.max_utterance_samples
+        if not reached_silence and not reached_limit:
+            return None
+
+        utterance = self._preprocessor.process(self._flush())
+        if len(utterance.samples) < self._config.min_speech_samples:
+            if self._config.debug_audio:
+                print(
+                    "vad: dropped short utterance "
+                    f"duration={utterance.duration_seconds:.2f}s"
+                )
+            return None
+        if self._config.debug_audio:
+            print(f"vad: utterance ready duration={utterance.duration_seconds:.2f}s")
+        return utterance
+
+    def flush(self) -> AudioUtterance | None:
+        if not self._recording or not self._buffer:
+            return None
+        utterance = self._preprocessor.process(self._flush())
+        if len(utterance.samples) < self._config.min_speech_samples:
+            return None
+        return utterance
+
+    def _flush(self) -> AudioUtterance:
+        utterance = AudioUtterance(
+            samples=tuple(self._buffer),
+            sample_rate=self._config.sample_rate,
+        )
+        self._recording = False
+        self._silence_blocks = 0
+        self._buffer = []
+        return utterance
+
+    def _log_level(self, decision: VADDecision) -> None:
+        if not self._config.debug_audio:
+            return
+        self._blocks_seen += 1
+        now = time.monotonic()
+        if now - self._last_level_log >= 0.5:
+            self._last_level_log = now
+            state = "recording" if self._recording else "idle"
+            noise = (
+                "n/a"
+                if decision.noise_floor is None
+                else f"{decision.noise_floor:.5f}"
+            )
+            print(
+                f"audio: rms={decision.rms:.5f} state={state} "
+                f"noise={noise} start={decision.start_threshold:.5f} "
+                f"stop={decision.stop_threshold:.5f}"
+            )
+
+
+class MicrophoneASR:
+    """Always-on microphone source with energy VAD and pluggable transcription."""
+
+    def __init__(
+        self,
+        transcriber: Transcriber,
+        config: MicrophoneConfig | None = None,
+        audio_blocks: Callable[[], Iterator[Iterable[float]]] | None = None,
+    ) -> None:
+        self._transcriber = transcriber
+        self._config = config or MicrophoneConfig()
+        self._audio_blocks = audio_blocks
+
+    def listen(self) -> Iterator[SpeechSegment]:
+        for utterance in self.listen_utterances():
+            if self._config.debug_audio:
+                print(f"asr: transcribing {utterance.duration_seconds:.2f}s utterance")
+            started = time.perf_counter()
+            segment = self._transcriber.transcribe(utterance)
+            elapsed = time.perf_counter() - started
+            if segment is not None:
+                if self._config.debug_audio:
+                    language = segment.language or "unknown"
+                    print(
+                        f"asr: transcript elapsed={elapsed:.2f}s "
+                        f"language={language} text={segment.text!r}"
+                    )
+                yield segment
+            elif self._config.debug_audio:
+                print(f"asr: no transcript elapsed={elapsed:.2f}s")
+
+    def listen_utterances(self) -> Iterator[AudioUtterance]:
+        segmenter = UtteranceSegmenter(
+            self._config,
+            preprocessor=build_audio_preprocessor(self._config),
+        )
+        try:
+            for block in self._blocks():
+                utterance = segmenter.accept(block)
+                if utterance is not None:
+                    yield utterance
+        finally:
+            utterance = segmenter.flush()
+            if utterance is not None:
+                yield utterance
+
+    def _blocks(self) -> Iterator[Iterable[float]]:
+        if self._audio_blocks is not None:
+            yield from self._audio_blocks()
+            return
+        yield from _sounddevice_blocks(self._config)
+
+
+class FixedTranscriptTranscriber:
+    """Development transcriber for testing microphone/VAD plumbing."""
+
+    def __init__(self, text: str) -> None:
+        self._text = text
+
+    def transcribe(self, utterance: AudioUtterance) -> SpeechSegment | None:
+        return SpeechSegment(
+            text=self._text,
+            language=None,
+            confidence=None,
+            final=True,
+        )
+
+
+@dataclass(frozen=True)
+class MoonshineConfig:
+    language: str = "en"
+    model: str = "small-streaming"
+    update_interval: float = 0.25
+    sample_rate: int = 16_000
+    block_size: int = 480
+    device: int | str | None = None
+    debug_audio: bool = False
+    print_stream: bool = False
+    word_timestamps: bool = False
+
+
+class MoonshineMicASR:
+    """Streaming microphone ASR using Moonshine Voice."""
+
+    def __init__(
+        self,
+        config: MoonshineConfig | None = None,
+        mic_factory: Callable[..., Any] | None = None,
+        model_resolver: Callable[..., tuple[str, Any]] | None = None,
+        log: Callable[[str], None] = print,
+    ) -> None:
+        self._config = config or MoonshineConfig()
+        self._mic_factory = mic_factory
+        self._model_resolver = model_resolver
+        self._log = log
+
+    def listen(self) -> Iterator[SpeechSegment]:
+        event_queue: queue.Queue[SpeechSegment | BaseException] = queue.Queue()
+        sink = _MoonshineEventSink(
+            event_queue=event_queue,
+            language=self._config.language,
+            print_stream=self._config.print_stream or self._config.debug_audio,
+            print_words=self._config.word_timestamps,
+            log=self._log,
+        )
+        mic = self._build_mic()
+        mic.add_listener(sink)
+        if self._config.debug_audio:
+            self._log(
+                "moonshine: listening "
+                f"language={self._config.language} model={self._config.model} "
+                f"sample_rate={self._config.sample_rate} "
+                f"block_size={self._config.block_size} "
+                f"update_interval={self._config.update_interval:.2f}s "
+                f"device={self._config.device!r}"
+            )
+
+        started = False
+        try:
+            mic.start()
+            started = True
+            while True:
+                try:
+                    item = event_queue.get(timeout=0.1)
+                except queue.Empty:
+                    continue
+                if isinstance(item, BaseException):
+                    raise RuntimeError("Moonshine streaming ASR failed") from item
+                yield item
+        finally:
+            if started:
+                try:
+                    mic.stop()
+                except Exception as exc:  # pragma: no cover - defensive cleanup
+                    if self._config.debug_audio:
+                        self._log(f"moonshine: stop failed: {exc}")
+            _close_moonshine_mic(mic)
+
+    def _build_mic(self) -> Any:
+        model_path, model_arch = self._resolve_model()
+        options = {}
+        if self._config.word_timestamps:
+            options["word_timestamps"] = "true"
+
+        factory = self._mic_factory or _load_moonshine_mic_transcriber()
+        return factory(
+            model_path=model_path,
+            model_arch=model_arch,
+            update_interval=self._config.update_interval,
+            device=self._config.device,
+            samplerate=self._config.sample_rate,
+            channels=1,
+            blocksize=self._config.block_size,
+            options=options or None,
+        )
+
+    def _resolve_model(self) -> tuple[str, Any]:
+        resolver = self._model_resolver or _load_moonshine_model_resolver()
+        return resolver(
+            wanted_language=self._config.language,
+            wanted_model_arch=_moonshine_model_arch(self._config.model),
+        )
+
+
+class _MoonshineEventSink:
+    def __init__(
+        self,
+        event_queue: queue.Queue[SpeechSegment | BaseException],
+        language: str,
+        print_stream: bool,
+        print_words: bool,
+        log: Callable[[str], None],
+    ) -> None:
+        self._event_queue = event_queue
+        self._language = language
+        self._print_stream = print_stream
+        self._print_words = print_words
+        self._log = log
+
+    def __call__(self, event: Any) -> None:
+        event_name = type(event).__name__
+        if event_name == "Error":
+            self._event_queue.put(getattr(event, "error", RuntimeError("unknown error")))
+            return
+
+        line = getattr(event, "line", None)
+        if line is None:
+            return
+
+        if event_name == "LineTextChanged":
+            self._log_stream_line("partial", line)
+            return
+        if event_name == "LineCompleted":
+            self._log_stream_line("final", line)
+            text = getattr(line, "text", "").strip()
+            if text:
+                self._event_queue.put(
+                    SpeechSegment(
+                        text=text,
+                        language=self._language,
+                        confidence=None,
+                        final=True,
+                    )
+                )
+
+    def _log_stream_line(self, label: str, line: Any) -> None:
+        if not self._print_stream:
+            return
+
+        text = getattr(line, "text", "").strip()
+        latency = getattr(line, "last_transcription_latency_ms", None)
+        latency_part = "" if latency is None else f" latency={latency}ms"
+        line_id = getattr(line, "line_id", None)
+        line_part = "" if line_id is None else f" line={line_id}"
+        self._log(f"moonshine: {label}{line_part}{latency_part} text={text!r}")
+
+        if self._print_words:
+            words = _format_moonshine_words(line)
+            if words:
+                self._log(f"moonshine: words {words}")
+
+
+@dataclass(frozen=True)
+class FasterWhisperConfig:
+    model_size: str = "base"
+    device: str = "cpu"
+    compute_type: str = "int8"
+    beam_size: int = 1
+    language: str | None = None
+    vad_filter: bool = True
+    vad_parameters: dict[str, Any] | None = None
+
+
+class FasterWhisperTranscriber:
+    """Transcribe complete utterances with faster-whisper."""
+
+    def __init__(
+        self,
+        config: FasterWhisperConfig | None = None,
+        model_factory: Callable[..., Any] | None = None,
+    ) -> None:
+        self._config = config or FasterWhisperConfig()
+        self._model_factory = model_factory
+        self._model: Any | None = None
+
+    def transcribe(self, utterance: AudioUtterance) -> SpeechSegment | None:
+        if utterance.sample_rate != 16_000:
+            raise ValueError("faster-whisper expects 16 kHz audio samples")
+
+        audio = _to_float32_array(utterance.samples)
+        model = self._get_model()
+        segments, info = model.transcribe(
+            audio,
+            beam_size=self._config.beam_size,
+            language=self._config.language,
+            vad_filter=self._config.vad_filter,
+            vad_parameters=self._config.vad_parameters,
+            condition_on_previous_text=False,
+        )
+        segment_list = list(segments)
+        text = " ".join(segment.text.strip() for segment in segment_list).strip()
+        if not text:
+            return None
+
+        return SpeechSegment(
+            text=text,
+            language=getattr(info, "language", None),
+            confidence=getattr(info, "language_probability", None),
+            final=True,
+        )
+
+    def _get_model(self) -> Any:
+        if self._model is None:
+            factory = self._model_factory or _load_faster_whisper_model_factory()
+            self._model = factory(
+                self._config.model_size,
+                device=self._config.device,
+                compute_type=self._config.compute_type,
+            )
+        return self._model
+
+
+def _sounddevice_blocks(config: MicrophoneConfig) -> Iterator[Iterable[float]]:
+    try:
+        import sounddevice as sd
+    except ImportError as exc:
+        raise RuntimeError(
+            "MicrophoneASR requires the optional 'sounddevice' dependency. "
+            "Install project dependencies before using --input mic."
+        ) from exc
+
+    devices = sd.query_devices()
+    if config.debug_audio:
+        print(f"audio: opening input stream device={config.device!r}")
+        print(f"audio: sample_rate={config.sample_rate} block_size={config.block_size}")
+        print_input_devices(devices)
+
+    audio_queue: queue.Queue[Iterable[float]] = queue.Queue()
+
+    def callback(indata, frames, time_info, status) -> None:  # noqa: ANN001
+        if status:
+            print(f"audio warning: {status}")
+        audio_queue.put(tuple(_flatten(indata)))
+
+    with sd.InputStream(
+        samplerate=config.sample_rate,
+        blocksize=config.block_size,
+        channels=1,
+        dtype="float32",
+        device=config.device,
+        callback=callback,
+    ):
+        if config.debug_audio:
+            print("audio: input stream opened")
+        while True:
+            try:
+                yield audio_queue.get(timeout=0.5)
+            except queue.Empty:
+                time.sleep(0.01)
+
+
+def rms(samples: Iterable[float]) -> float:
+    total = 0.0
+    count = 0
+    for sample in _flatten(samples):
+        total += sample * sample
+        count += 1
+    if count == 0:
+        return 0.0
+    return math.sqrt(total / count)
+
+
+def build_vad(config: MicrophoneConfig) -> VAD:
+    if config.vad_mode == "fixed":
+        return EnergyVAD(config.start_threshold, config.stop_threshold)
+    if config.vad_mode == "adaptive":
+        return AdaptiveEnergyVAD(
+            min_start_threshold=config.start_threshold,
+            min_stop_threshold=config.stop_threshold,
+            noise_multiplier=config.noise_multiplier,
+            noise_update_alpha=config.noise_update_alpha,
+        )
+    raise ValueError(f"unknown VAD mode: {config.vad_mode}")
+
+
+def build_audio_preprocessor(config: MicrophoneConfig) -> AudioPreprocessor:
+    if config.denoise_mode == "off":
+        return NoOpAudioPreprocessor()
+    if config.denoise_mode == "spectral":
+        return SpectralNoiseReducer(
+            sample_rate=config.sample_rate,
+            profile_samples=int(config.sample_rate * config.noise_profile_ms / 1000),
+            strength=config.denoise_strength,
+            min_gain=config.denoise_min_gain,
+            debug=config.debug_audio,
+        )
+    raise ValueError(f"unknown denoise mode: {config.denoise_mode}")
+
+
+def _smooth(previous: float, current: float, alpha: float) -> float:
+    clamped_alpha = min(1.0, max(0.0, alpha))
+    return previous * (1.0 - clamped_alpha) + current * clamped_alpha
+
+
+def _flatten(samples: Iterable[float]) -> Iterator[float]:
+    for sample in samples:
+        if hasattr(sample, "__iter__") and not isinstance(sample, (str, bytes)):
+            yield from _flatten(sample)
+        else:
+            yield float(sample)
+
+
+def _load_faster_whisper_model_factory() -> Callable[..., Any]:
+    try:
+        from faster_whisper import WhisperModel
+    except ImportError as exc:
+        raise RuntimeError(
+            "FasterWhisperTranscriber requires the optional 'faster-whisper' "
+            "dependency. Install project dependencies before using --input mic."
+        ) from exc
+    return WhisperModel
+
+
+def _load_moonshine_mic_transcriber() -> Callable[..., Any]:
+    try:
+        from moonshine_voice import MicTranscriber
+    except ImportError as exc:
+        raise RuntimeError(
+            "MoonshineMicASR requires the optional 'moonshine-voice' dependency. "
+            "Install it before using --asr-provider moonshine."
+        ) from exc
+    return MicTranscriber
+
+
+def _load_moonshine_model_resolver() -> Callable[..., tuple[str, Any]]:
+    try:
+        from moonshine_voice import get_model_for_language
+    except ImportError as exc:
+        raise RuntimeError(
+            "MoonshineMicASR requires the optional 'moonshine-voice' dependency. "
+            "Install it before using --asr-provider moonshine."
+        ) from exc
+    return get_model_for_language
+
+
+def _moonshine_model_arch(model: str) -> Any:
+    try:
+        from moonshine_voice import ModelArch
+    except ImportError as exc:
+        raise RuntimeError(
+            "MoonshineMicASR requires the optional 'moonshine-voice' dependency. "
+            "Install it before using --asr-provider moonshine."
+        ) from exc
+
+    model_map = {
+        "tiny": ModelArch.TINY,
+        "base": ModelArch.BASE,
+        "tiny-streaming": ModelArch.TINY_STREAMING,
+        "base-streaming": ModelArch.BASE_STREAMING,
+        "small-streaming": ModelArch.SMALL_STREAMING,
+        "medium-streaming": ModelArch.MEDIUM_STREAMING,
+    }
+    try:
+        return model_map[model]
+    except KeyError as exc:
+        choices = ", ".join(sorted(model_map))
+        raise ValueError(f"unknown Moonshine model: {model}; choices: {choices}") from exc
+
+
+def _format_moonshine_words(line: Any) -> str:
+    words = getattr(line, "words", None) or []
+    formatted = []
+    for word in words:
+        text = getattr(word, "word", "").strip()
+        if not text:
+            continue
+        start = getattr(word, "start", None)
+        end = getattr(word, "end", None)
+        if start is None or end is None:
+            formatted.append(text)
+        else:
+            formatted.append(f"{text}[{start:.2f}-{end:.2f}s]")
+    return " ".join(formatted)
+
+
+def _close_moonshine_mic(mic: Any) -> None:
+    stream = getattr(mic, "_sd_stream", None)
+    if stream is not None:
+        try:
+            stream.stop()
+        except Exception:
+            pass
+        try:
+            stream.close()
+        except Exception:
+            pass
+    mic.close()
+
+
+def _to_float32_array(samples: tuple[float, ...]) -> Any:
+    try:
+        import numpy as np
+    except ImportError as exc:
+        raise RuntimeError(
+            "FasterWhisperTranscriber requires the optional 'numpy' dependency. "
+            "Install project dependencies before using --input mic."
+        ) from exc
+    return np.asarray(samples, dtype=np.float32)
+
+
+def _load_numpy() -> Any:
+    try:
+        import numpy as np
+    except ImportError as exc:
+        raise RuntimeError("Audio preprocessing requires the optional 'numpy' dependency.") from exc
+    return np
+
+
+def _spectral_subtract(
+    np: Any,
+    audio: Any,
+    noise: Any,
+    strength: float,
+    min_gain: float,
+) -> Any:
+    n_fft = 512
+    hop = 128
+    if len(audio) < n_fft or len(noise) < n_fft:
+        return audio
+
+    window = np.hanning(n_fft).astype(np.float32)
+    noise_frames = _frames(np, noise, n_fft, hop)
+    noise_spectrum = np.median(
+        np.abs(np.fft.rfft(noise_frames * window, axis=1)),
+        axis=0,
+    )
+
+    audio_frames = _frames(np, audio, n_fft, hop)
+    spectrum = np.fft.rfft(audio_frames * window, axis=1)
+    magnitude = np.abs(spectrum)
+    phase = np.exp(1j * np.angle(spectrum))
+    gain = 1.0 - strength * (noise_spectrum / (magnitude + 1e-6))
+    gain = np.clip(gain, min_gain, 1.0)
+    cleaned_spectrum = magnitude * gain * phase
+    cleaned_frames = np.fft.irfft(cleaned_spectrum, n=n_fft, axis=1).astype(np.float32)
+    return _overlap_add(np, cleaned_frames, len(audio), hop, window)
+
+
+def _frames(np: Any, samples: Any, n_fft: int, hop: int) -> Any:
+    if len(samples) < n_fft:
+        samples = np.pad(samples, (0, n_fft - len(samples)))
+    frame_count = 1 + math.ceil((len(samples) - n_fft) / hop)
+    padded_length = (frame_count - 1) * hop + n_fft
+    if padded_length > len(samples):
+        samples = np.pad(samples, (0, padded_length - len(samples)))
+    return np.stack(
+        [samples[index * hop : index * hop + n_fft] for index in range(frame_count)]
+    )
+
+
+def _overlap_add(np: Any, frames: Any, output_length: int, hop: int, window: Any) -> Any:
+    output = np.zeros((frames.shape[0] - 1) * hop + frames.shape[1], dtype=np.float32)
+    weight = np.zeros_like(output)
+    for index, frame in enumerate(frames):
+        start = index * hop
+        output[start : start + len(frame)] += frame * window
+        weight[start : start + len(frame)] += window * window
+    output = output / np.maximum(weight, 1e-6)
+    return output[:output_length]
+
+
+def _match_rms(np: Any, samples: Any, target_rms: float) -> Any:
+    current = float(np.sqrt(np.mean(samples * samples))) if len(samples) else 0.0
+    if current <= 1e-6:
+        return samples
+    scaled = samples * min(4.0, target_rms / current)
+    return np.clip(scaled, -1.0, 1.0)
+
+
+def input_devices() -> list[dict[str, Any]]:
+    try:
+        import sounddevice as sd
+    except ImportError as exc:
+        raise RuntimeError(
+            "Listing devices requires the optional 'sounddevice' dependency."
+        ) from exc
+
+    devices = sd.query_devices()
+    return [
+        {
+            "index": index,
+            "name": device["name"],
+            "max_input_channels": device["max_input_channels"],
+            "default_samplerate": device["default_samplerate"],
+        }
+        for index, device in enumerate(devices)
+        if int(device["max_input_channels"]) > 0
+    ]
+
+
+def print_input_devices(devices: Any | None = None) -> None:
+    if devices is None:
+        try:
+            import sounddevice as sd
+        except ImportError as exc:
+            raise RuntimeError(
+                "Listing devices requires the optional 'sounddevice' dependency."
+            ) from exc
+        devices = sd.query_devices()
+
+    found = False
+    for index, device in enumerate(devices):
+        if int(device["max_input_channels"]) <= 0:
+            continue
+        found = True
+        name = device["name"]
+        channels = device["max_input_channels"]
+        sample_rate = device["default_samplerate"]
+        print(f"{index}: {name} inputs={channels} default_samplerate={sample_rate}")
+    if not found:
+        print("No input devices found.")
+
+
+def probe_microphone(config: MicrophoneConfig, seconds: float = 5.0) -> None:
+    started = time.monotonic()
+    peak = 0.0
+    blocks = 0
+    print(
+        "mic probe: speak now; "
+        f"threshold start={config.start_threshold:.5f} stop={config.stop_threshold:.5f}"
+    )
+    for block in _sounddevice_blocks(config):
+        level = rms(block)
+        peak = max(peak, level)
+        blocks += 1
+        print(f"mic probe: rms={level:.5f} peak={peak:.5f}")
+        if time.monotonic() - started >= seconds:
+            break
+    print(f"mic probe: blocks={blocks} peak={peak:.5f}")

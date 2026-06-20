@@ -1,0 +1,19 @@
+[project]
+name = "lola"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "faster-whisper>=1.1.0",
+    "moonshine-voice>=0.0.62",
+    "numpy>=1.26",
+    "sounddevice>=0.4.6",
+]
+
+[project.scripts]
+lola = "lola.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"

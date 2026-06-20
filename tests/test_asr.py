@@ -1,0 +1,218 @@
+import unittest
+from dataclasses import dataclass
+from unittest.mock import patch
+
+from lola.asr import (
+    AdaptiveEnergyVAD,
+    FasterWhisperConfig,
+    FasterWhisperTranscriber,
+    FixedTranscriptTranscriber,
+    _MoonshineEventSink,
+    MicrophoneASR,
+    MicrophoneConfig,
+    SpectralNoiseReducer,
+    UtteranceSegmenter,
+)
+from lola.events import AudioUtterance
+
+
+class UtteranceSegmenterTest(unittest.TestCase):
+    def test_emits_utterance_after_silence(self):
+        config = MicrophoneConfig(
+            sample_rate=1_000,
+            block_ms=100,
+            start_threshold=0.05,
+            stop_threshold=0.03,
+            silence_ms=200,
+            min_speech_ms=100,
+        )
+        segmenter = UtteranceSegmenter(config)
+
+        blocks = [
+            [0.0] * 100,
+            [0.1] * 100,
+            [0.1] * 100,
+            [0.0] * 100,
+            [0.0] * 100,
+        ]
+        utterances = [segmenter.accept(block) for block in blocks]
+
+        emitted = [utterance for utterance in utterances if utterance is not None]
+        self.assertEqual(len(emitted), 1)
+        self.assertEqual(emitted[0].sample_rate, 1_000)
+        self.assertEqual(len(emitted[0].samples), 400)
+
+    def test_adaptive_vad_ignores_noise_floor_then_starts_on_near_speech(self):
+        vad = AdaptiveEnergyVAD(
+            min_start_threshold=0.015,
+            min_stop_threshold=0.010,
+            noise_multiplier=5.0,
+            noise_update_alpha=0.25,
+        )
+
+        for _ in range(5):
+            decision = vad.analyze([0.004] * 100, recording=False)
+            self.assertFalse(decision.is_start)
+
+        background = vad.analyze([0.012] * 100, recording=False)
+        near_speech = vad.analyze([0.050] * 100, recording=False)
+
+        self.assertFalse(background.is_start)
+        self.assertTrue(near_speech.is_start)
+        self.assertIsNotNone(near_speech.noise_floor)
+
+
+class MicrophoneASRTest(unittest.TestCase):
+    def test_transcribes_emitted_utterances(self):
+        config = MicrophoneConfig(
+            sample_rate=1_000,
+            block_ms=100,
+            start_threshold=0.05,
+            stop_threshold=0.03,
+            silence_ms=100,
+            min_speech_ms=100,
+            vad_mode="fixed",
+        )
+
+        def blocks():
+            yield [0.1] * 100
+            yield [0.0] * 100
+
+        asr = MicrophoneASR(
+            transcriber=FixedTranscriptTranscriber("lola open safari"),
+            config=config,
+            audio_blocks=blocks,
+        )
+
+        segments = list(asr.listen())
+
+        self.assertEqual(len(segments), 1)
+        self.assertEqual(segments[0].text, "lola open safari")
+
+
+class SpectralNoiseReducerTest(unittest.TestCase):
+    def test_process_preserves_duration(self):
+        reducer = SpectralNoiseReducer(
+            sample_rate=16_000,
+            profile_samples=1_600,
+            strength=1.0,
+            min_gain=0.2,
+        )
+        reducer.observe_noise([0.01, -0.01] * 800)
+        utterance = AudioUtterance(samples=tuple([0.05, -0.05] * 1_000), sample_rate=16_000)
+
+        cleaned = reducer.process(utterance)
+
+        self.assertEqual(cleaned.sample_rate, utterance.sample_rate)
+        self.assertEqual(len(cleaned.samples), len(utterance.samples))
+
+
+class FasterWhisperTranscriberTest(unittest.TestCase):
+    def test_transcribes_with_fake_model(self):
+        model = FakeWhisperModel()
+
+        with patch("lola.asr._to_float32_array", lambda samples: list(samples)):
+            transcriber = FasterWhisperTranscriber(
+                FasterWhisperConfig(model_size="base", device="cpu", compute_type="int8"),
+                model_factory=lambda *args, **kwargs: model,
+            )
+            segment = transcriber.transcribe(
+                AudioUtterance(samples=(0.1, 0.2, 0.3), sample_rate=16_000)
+            )
+
+        self.assertIsNotNone(segment)
+        assert segment is not None
+        self.assertEqual(segment.text, "lola open safari")
+        self.assertEqual(segment.language, "en")
+        self.assertEqual(segment.confidence, 0.91)
+        self.assertEqual(model.audio, [0.1, 0.2, 0.3])
+        self.assertEqual(model.kwargs["beam_size"], 1)
+        self.assertIsNone(model.kwargs["language"])
+        self.assertTrue(model.kwargs["vad_filter"])
+
+
+class MoonshineEventSinkTest(unittest.TestCase):
+    def test_logs_partial_and_emits_completed_segments(self):
+        event_queue = FakeQueue()
+        logs = []
+        sink = _MoonshineEventSink(
+            event_queue=event_queue,
+            language="en",
+            print_stream=True,
+            print_words=True,
+            log=logs.append,
+        )
+
+        sink(fake_moonshine_event("LineTextChanged", FakeMoonshineLine("hey lola")))
+        sink(
+            fake_moonshine_event(
+                "LineCompleted",
+                FakeMoonshineLine(
+                    "hey lola open safari",
+                    words=[FakeMoonshineWord("hey", 0.0, 0.2)],
+                ),
+            )
+        )
+
+        self.assertEqual(len(event_queue.items), 1)
+        self.assertEqual(event_queue.items[0].text, "hey lola open safari")
+        self.assertEqual(event_queue.items[0].language, "en")
+        self.assertTrue(event_queue.items[0].final)
+        self.assertIn("moonshine: partial", logs[0])
+        self.assertIn("moonshine: final", logs[1])
+        self.assertEqual(logs[2], "moonshine: words hey[0.00-0.20s]")
+
+
+class FakeWhisperModel:
+    def __init__(self) -> None:
+        self.audio = None
+        self.kwargs = None
+
+    def transcribe(self, audio, **kwargs):
+        self.audio = audio
+        self.kwargs = kwargs
+        return iter([FakeSegment(" lola open safari ")]), FakeInfo("en", 0.91)
+
+
+@dataclass(frozen=True)
+class FakeSegment:
+    text: str
+
+
+@dataclass(frozen=True)
+class FakeInfo:
+    language: str
+    language_probability: float
+
+
+class FakeQueue:
+    def __init__(self) -> None:
+        self.items = []
+
+    def put(self, item) -> None:
+        self.items.append(item)
+
+
+def fake_moonshine_event(name: str, line):
+    event = type(name, (), {})()
+    event.line = line
+    return event
+
+
+class FakeMoonshineLine:
+    def __init__(self, text: str, words=None) -> None:
+        self.text = text
+        self.line_id = 123
+        self.last_transcription_latency_ms = 42
+        self.words = words or []
+
+
+@dataclass(frozen=True)
+class FakeMoonshineWord:
+    word: str
+    start: float
+    end: float
+
+
+if __name__ == "__main__":
+    unittest.main()
