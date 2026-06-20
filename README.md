@@ -2,6 +2,22 @@
 
 Lola is a local-first voice agent prototype for computer use on macOS.
 
+## Project Overview
+
+Lola lets a user control desktop apps with voice. It listens for spoken
+commands, transcribes them locally, asks a bounded planner what action to take,
+and then uses local macOS UI automation to open apps, inspect screens, click
+controls, type text, and continue from the observed result.
+
+The problem it tackles is the gap between voice assistants and real computer
+use. Most assistants can answer questions or trigger a fixed shortcut, but they
+do not reliably operate arbitrary desktop apps. Lola prototypes a safer
+computer-use loop:
+
+```text
+hear command -> understand intent -> choose a safe tool -> act -> observe -> continue
+```
+
 The current MVP is:
 
 ```text
@@ -16,6 +32,41 @@ segmentation, OpenAI for planning, and Peekaboo for local UI observation and
 actions. Ollama, Sherpa, LiveKit, AppleScript, Moonshine, and faster-whisper
 experiments remain documented or parked in code, but they are not the primary
 shipping path.
+
+## Idea And Tech Stack
+
+Core idea:
+
+- Keep audio capture and desktop execution local.
+- Use an LLM for intent and step-by-step planning.
+- Keep tools bounded so the model cannot run arbitrary shell commands.
+- Observe the UI after actions instead of blindly chaining clicks and typing.
+- Ask for confirmation before sending drafted messages.
+
+Technology stack:
+
+- Python 3.12 and `uv` for the CLI/runtime.
+- `sounddevice` for local microphone capture.
+- Silero VAD for speech segmentation.
+- NVIDIA NeMo Parakeet for local English ASR.
+- OpenAI or Ollama for structured intent planning.
+- Peekaboo for macOS screen/UI observation and UI actions.
+- AppleScript/macOS automation for legacy/simple local actions.
+- `unittest` for regression coverage.
+
+## Product Demo
+
+Demo link: `TODO: add video, hosted demo, or presentation link`
+
+Suggested demo flow:
+
+```text
+1. Run Lola in console mode and ask it to open an app.
+2. Ask it to search Gmail or Finder.
+3. Ask it to draft a message in Slack/WhatsApp.
+4. Show the native confirmation before sending.
+5. Run the same flow from microphone input.
+```
 
 ## Status
 
