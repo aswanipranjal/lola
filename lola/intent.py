@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import json
 import os
+import base64
 import re
 import string
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Mapping, Protocol
 
 from .events import Intent, SpeechSegment
@@ -189,6 +191,7 @@ class OllamaIntentParser:
             slots={
                 "intent": normalized["intent"],
                 "confidence": normalized["confidence"],
+                "task_frame": normalized["task_frame"],
                 "steps": normalized["steps"],
                 "needs_confirmation": normalized["needs_confirmation"],
                 "clarifying_question": normalized["clarifying_question"],
@@ -271,8 +274,8 @@ class OpenAIIntentParser:
         body: dict[str, Any] = {
             "model": self._config.model,
             "messages": [
-                {"role": "system", "content": _ollama_system_prompt(self._config.tools)},
-                {"role": "user", "content": self._build_user_prompt(command)},
+                {"role": "system", "content": _openai_system_prompt(self._config.tools)},
+                {"role": "user", "content": self._build_user_content(command)},
             ],
             "response_format": {"type": "json_object"},
             "store": False,
@@ -331,6 +334,7 @@ class OpenAIIntentParser:
             slots={
                 "intent": normalized["intent"],
                 "confidence": normalized["confidence"],
+                "task_frame": normalized["task_frame"],
                 "steps": normalized["steps"],
                 "needs_confirmation": normalized["needs_confirmation"],
                 "clarifying_question": normalized["clarifying_question"],
@@ -353,6 +357,16 @@ class OpenAIIntentParser:
             },
             ensure_ascii=True,
         )
+
+    def _build_user_content(self, command: str) -> str | list[dict[str, Any]]:
+        prompt = self._build_user_prompt(command)
+        data_url = _latest_context_screenshot_data_url(self._context)
+        if data_url is None:
+            return prompt
+        return [
+            {"type": "text", "text": prompt},
+            {"type": "image_url", "image_url": {"url": data_url}},
+        ]
 
 
 class OpenAIIntentError(RuntimeError):
@@ -410,24 +424,54 @@ def _ollama_system_prompt(tools: tuple[str, ...]) -> str:
         "context only when it is relevant. Return only JSON matching the "
         "provided schema. You may use only these tools:\n"
         f"{tool_list}\n"
+        "The active user_transcript is the only task to execute. Treat "
+        "current_context as state evidence only: use it to understand what is "
+        "already open, focused, observed, or completed, but never copy an old "
+        "transcript, search query, recipient, message, or destination into the "
+        "current plan unless it is explicitly present in active_request or "
+        "user_transcript. "
+        "Always create and preserve a task_frame for the active request. "
+        "The task_frame is the canonical LLM-understood intent and should carry "
+        "stable fields such as type, app, recipient, message, query, target, "
+        "url, or media_title when relevant. For example, 'send hi to Pranjal "
+        "on Slack' should use task_frame={\"type\":\"send_message\","
+        "\"app\":\"Slack\",\"recipient\":\"Pranjal\",\"message\":\"hi\"}. "
+        "When current_context.active_task_frame exists, use it as the source "
+        "of truth for recipient, message, app, media title, and query instead "
+        "of reparsing the raw transcript on later steps. "
         "Choose only tools needed for the user's explicit request. Do not add "
         "extra destination tools just because an app was opened recently. If "
         "the command is ambiguous or not actionable, set should_act=false or "
         "needs_confirmation=true instead of inventing details. When "
         "current_context.agent_loop is present, return only the next single "
-        "tool step. For UI tasks, use observe_screen before clicking unknown "
+        "tool step. If current_context.app_affordances lists capabilities for "
+        "the active app, you may choose those shortcuts when the observation "
+        "does not expose a useful visible control; they are optional "
+        "capabilities, not required scripts. When prior tool feedback says an "
+        "element is state evidence or an already selected task target, do not "
+        "click that element again; use the evidence to choose the next missing "
+        "action. For example, after selecting a chat/contact, a header with "
+        "that contact's name usually means the conversation is active, so look "
+        "for an input candidate, type the message, use a hotkey, or observe "
+        "again instead of opening the profile/header. "
+        "If the user message includes an image, it is the latest screen "
+        "screenshot from observe_screen. Treat that screenshot as primary "
+        "visual evidence and use Peekaboo labels as metadata that may be "
+        "incomplete. For UI tasks, use observe_screen before clicking unknown "
         "targets, then prefer click_ui with an element_id and snapshot from the "
         "latest peekaboo_observation. If that observation has relevant_elements, "
-        "prefer those before the broader elements list. If the latest observation "
-        "has task_hints, use them as extracted context from the active transcript: "
-        "for send_message tasks, message_text is the exact text to type, recipient "
-        "is the requested person/chat, active_context means the current screen "
-        "already appears to be that chat, and input_candidates are preferred "
-        "typing targets. If task_hints has navigation_hint, follow its suggested "
-        "bounded steps before clicking generic windows, groups, or root containers. "
-        "If active_context matches the requested recipient and "
-        "message_text is present, prefer type_text(message_text) over clicking a "
-        "generic window, group, or root container again. After type_text(message_text) "
+        "prefer those before the broader elements list. If it has "
+        "input_candidates, prefer those before typing. Never use click_ui on an "
+        "element marked clickable=false or ui_kind=root_container; those are "
+        "window/container evidence, not useful action targets. For send_message tasks, "
+        "the task_frame.message is the exact text to send and "
+        "task_frame.recipient is the person/chat to navigate to. Do not type "
+        "the app name as part of the recipient. Do not type task_frame.message "
+        "until the current observation shows an input candidate/composer for the "
+        "target conversation. If the recipient conversation is not clearly open "
+        "and no clickable recipient row is visible, use the app's search or "
+        "quick-switcher shortcut, then type only task_frame.recipient. After "
+        "type_text(task_frame.message) "
         "for a send_message request, choose press_hotkey(keys='enter') next unless "
         "there is a visible send button that is safer. Opening or focusing an app is not complete "
         "when the user also asked to click, play, search, type, select, or operate "
@@ -444,7 +488,7 @@ def _openai_system_prompt(tools: tuple[str, ...]) -> str:
     return (
         _ollama_system_prompt(tools)
         + "\nReturn exactly one JSON object with these top-level keys: "
-        "should_act, confidence, intent, steps, needs_confirmation, "
+        "should_act, confidence, intent, task_frame, steps, needs_confirmation, "
         "clarifying_question. Each steps item must be {\"tool\": string, "
         "\"args\": object}. Do not return {\"name\": ..., \"parameters\": ...}."
     )
@@ -458,6 +502,10 @@ def _ollama_plan_schema(tools: tuple[str, ...]) -> dict[str, Any]:
             "should_act": {"type": "boolean"},
             "confidence": {"type": "number", "minimum": 0, "maximum": 1},
             "intent": {"type": "string"},
+            "task_frame": {
+                "type": ["object", "null"],
+                "additionalProperties": True,
+            },
             "steps": {
                 "type": "array",
                 "items": {
@@ -477,6 +525,7 @@ def _ollama_plan_schema(tools: tuple[str, ...]) -> dict[str, Any]:
             "should_act",
             "confidence",
             "intent",
+            "task_frame",
             "steps",
             "needs_confirmation",
             "clarifying_question",
@@ -493,7 +542,28 @@ def _coerce_tool_plan_shape(plan: dict[str, Any], tools: tuple[str, ...]) -> dic
     """
 
     if "should_act" in plan:
-        return plan
+        return _coerce_full_plan_shape(plan)
+
+    steps = plan.get("steps")
+    if isinstance(steps, list):
+        coerced = _coerce_steps_shape(plan)
+        normalized_steps = coerced.get("steps")
+        if isinstance(normalized_steps, list) and all(
+            isinstance(step, dict)
+            and isinstance(step.get("tool"), str)
+            and step.get("tool") in set(tools)
+            and isinstance(step.get("args"), dict)
+            for step in normalized_steps
+        ):
+            return {
+                "should_act": True,
+                "confidence": _coerce_confidence(plan.get("confidence"), default=0.8),
+                "intent": str(plan.get("intent") or "tool_plan"),
+                "task_frame": _coerce_task_frame(plan.get("task_frame")),
+                "steps": normalized_steps,
+                "needs_confirmation": bool(plan.get("needs_confirmation", False)),
+                "clarifying_question": plan.get("clarifying_question"),
+            }
 
     tool = plan.get("name") or plan.get("tool")
     args = plan.get("parameters") if "parameters" in plan else plan.get("args")
@@ -508,16 +578,113 @@ def _coerce_tool_plan_shape(plan: dict[str, Any], tools: tuple[str, ...]) -> dic
         "should_act": True,
         "confidence": 0.8,
         "intent": tool,
+        "task_frame": _coerce_task_frame(plan.get("task_frame")),
         "steps": [{"tool": tool, "args": args}],
         "needs_confirmation": False,
         "clarifying_question": None,
     }
 
 
+def _coerce_steps_shape(plan: dict[str, Any]) -> dict[str, Any]:
+    steps = plan.get("steps")
+    if not isinstance(steps, list):
+        return plan
+
+    normalized_steps: list[Any] = []
+    changed = False
+    for step in steps:
+        if not isinstance(step, dict):
+            normalized_steps.append(step)
+            continue
+        if "args" in step:
+            normalized_steps.append(step)
+            continue
+        args = step.get("parameters")
+        if args is None:
+            args = {}
+        normalized_steps.append({**step, "args": args})
+        changed = True
+
+    if not changed:
+        return plan
+    return {**plan, "steps": normalized_steps}
+
+
+def _coerce_full_plan_shape(plan: dict[str, Any]) -> dict[str, Any]:
+    coerced = _coerce_steps_shape(plan)
+    return {
+        **coerced,
+        "confidence": _coerce_confidence(coerced.get("confidence"), default=0.8),
+        "intent": str(coerced.get("intent") or "tool_plan"),
+        "task_frame": _coerce_task_frame(coerced.get("task_frame")),
+        "needs_confirmation": bool(coerced.get("needs_confirmation", False)),
+        "clarifying_question": coerced.get("clarifying_question"),
+    }
+
+
+def _coerce_confidence(value: Any, *, default: float) -> float:
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return default
+    return min(1.0, max(0.0, float(value)))
+
+
+def _coerce_task_frame(value: Any) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        return {}
+    return {
+        str(key): item
+        for key, item in value.items()
+        if isinstance(key, str)
+        and item is not None
+        and isinstance(item, str | int | float | bool | list | dict)
+    }
+
+
+def _latest_context_screenshot_data_url(context: Mapping[str, Any]) -> str | None:
+    path, mime_type = _latest_context_screenshot(context)
+    if path is None:
+        return None
+    try:
+        data = Path(path).read_bytes()
+    except OSError:
+        return None
+    if not data:
+        return None
+    encoded = base64.b64encode(data).decode("ascii")
+    return f"data:{mime_type};base64,{encoded}"
+
+
+def _latest_context_screenshot(context: Mapping[str, Any]) -> tuple[str | None, str]:
+    results = context.get("recent_tool_results")
+    if not isinstance(results, list):
+        return None, "image/png"
+    for result in reversed(results):
+        if not isinstance(result, dict):
+            continue
+        message = result.get("message")
+        if not isinstance(message, str):
+            continue
+        try:
+            payload = json.loads(message)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(payload, dict) or payload.get("type") != "peekaboo_observation":
+            continue
+        path = payload.get("screenshot_path")
+        if not isinstance(path, str) or not path:
+            continue
+        mime_type = payload.get("screenshot_mime_type")
+        if not isinstance(mime_type, str) or not mime_type:
+            mime_type = "image/png"
+        return path, mime_type
+    return None, "image/png"
+
+
 def _validate_ollama_plan(plan: dict[str, Any], tools: tuple[str, ...]) -> dict[str, Any]:
     should_act = plan.get("should_act")
     confidence = plan.get("confidence")
     intent = plan.get("intent")
+    task_frame = plan.get("task_frame")
     steps = plan.get("steps")
     needs_confirmation = plan.get("needs_confirmation")
     clarifying_question = plan.get("clarifying_question")
@@ -530,6 +697,7 @@ def _validate_ollama_plan(plan: dict[str, Any], tools: tuple[str, ...]) -> dict[
         raise OllamaIntentError("plan.confidence must be between 0 and 1")
     if not isinstance(intent, str):
         raise OllamaIntentError("plan.intent must be a string")
+    normalized_task_frame = _coerce_task_frame(task_frame)
     if not isinstance(steps, list):
         raise OllamaIntentError("plan.steps must be a list")
     if not isinstance(needs_confirmation, bool):
@@ -554,6 +722,7 @@ def _validate_ollama_plan(plan: dict[str, Any], tools: tuple[str, ...]) -> dict[
         "should_act": should_act,
         "confidence": float(confidence),
         "intent": intent,
+        "task_frame": normalized_task_frame,
         "steps": normalized_steps,
         "needs_confirmation": needs_confirmation,
         "clarifying_question": clarifying_question,

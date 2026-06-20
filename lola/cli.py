@@ -6,11 +6,7 @@ import argparse
 
 from .asr import (
     ConsoleASR,
-    FasterWhisperConfig,
-    FasterWhisperTranscriber,
     FixedTranscriptTranscriber,
-    MoonshineConfig,
-    MoonshineMicASR,
     MicrophoneASR,
     MicrophoneConfig,
     ParakeetConfig,
@@ -20,6 +16,7 @@ from .asr import (
     print_input_devices,
     probe_microphone,
 )
+from .confirmation import native_macos_confirmation
 from .intent import (
     OllamaIntentConfig,
     OllamaIntentParser,
@@ -45,6 +42,7 @@ def main() -> None:
         parser=build_intent_parser(args),
         tools=tools,
         agent_max_steps=args.agent_max_steps,
+        confirm_send=None if args.no_confirm_send else native_macos_confirmation,
     )
     agent.run()
 
@@ -88,20 +86,6 @@ def build_asr(args: argparse.Namespace):
     config = build_microphone_config(args)
     if args.mock_transcript:
         transcriber = FixedTranscriptTranscriber(args.mock_transcript)
-    elif args.asr_provider == "moonshine":
-        return MoonshineMicASR(
-            MoonshineConfig(
-                language=args.moonshine_language or args.language or "en",
-                model=args.moonshine_model,
-                update_interval=args.moonshine_update_interval,
-                sample_rate=args.sample_rate,
-                block_size=config.block_size,
-                device=config.device,
-                debug_audio=args.debug_audio,
-                print_stream=args.stream_segments,
-                word_timestamps=args.moonshine_word_timestamps,
-            )
-        )
     elif args.asr_provider == "sherpa":
         return SherpaStreamingASR(
             SherpaConfig(
@@ -139,16 +123,7 @@ def build_asr(args: argparse.Namespace):
             )
         )
     else:
-        transcriber = FasterWhisperTranscriber(
-            FasterWhisperConfig(
-                model_size=args.model,
-                device=args.model_device,
-                compute_type=args.compute_type,
-                beam_size=args.beam_size,
-                language=args.language,
-                vad_filter=not args.disable_model_vad,
-            )
-        )
+        raise ValueError(f"unsupported ASR provider: {args.asr_provider}")
     return MicrophoneASR(transcriber=transcriber, config=config)
 
 
@@ -159,6 +134,7 @@ def build_microphone_config(args: argparse.Namespace) -> MicrophoneConfig:
         block_ms=args.block_ms,
         start_threshold=args.start_threshold,
         stop_threshold=args.stop_threshold,
+        start_confirm_ms=args.start_confirm_ms,
         silence_ms=args.silence_ms,
         min_speech_ms=args.min_speech_ms,
         max_utterance_ms=args.max_utterance_ms,
@@ -167,6 +143,9 @@ def build_microphone_config(args: argparse.Namespace) -> MicrophoneConfig:
         vad_mode=args.vad_mode,
         noise_multiplier=args.noise_multiplier,
         noise_update_alpha=args.noise_update_alpha,
+        noise_update_max_ratio=args.noise_update_max_ratio,
+        silero_start_probability=args.silero_start_probability,
+        silero_stop_probability=args.silero_stop_probability,
         denoise_mode=args.denoise,
         denoise_strength=args.denoise_strength,
         denoise_min_gain=args.denoise_min_gain,
@@ -193,6 +172,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=int,
         default=1,
         help="Maximum observe-act planner iterations per transcript.",
+    )
+    parser.add_argument(
+        "--no-confirm-send",
+        action="store_true",
+        help="Do not show a native confirmation dialog before sending drafted messages.",
     )
     parser.add_argument(
         "--mock-transcript",
@@ -274,31 +258,55 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--asr-provider",
-        choices=("faster-whisper", "moonshine", "sherpa", "parakeet"),
-        default="faster-whisper",
-        help="ASR provider for --input mic.",
+        choices=("parakeet", "sherpa"),
+        default="parakeet",
+        help="ASR provider for --input mic. Moonshine and faster-whisper are disabled in this build.",
     )
     parser.add_argument("--sample-rate", type=int, default=16_000)
     parser.add_argument("--block-ms", type=int, default=30)
-    parser.add_argument("--start-threshold", type=float, default=0.015)
-    parser.add_argument("--stop-threshold", type=float, default=0.010)
+    parser.add_argument("--start-threshold", type=float, default=0.035)
+    parser.add_argument("--stop-threshold", type=float, default=0.020)
+    parser.add_argument(
+        "--start-confirm-ms",
+        type=int,
+        default=120,
+        help="Speech must stay above the start threshold for this long before recording starts.",
+    )
     parser.add_argument(
         "--vad-mode",
-        choices=("adaptive", "fixed"),
+        choices=("adaptive", "fixed", "silero"),
         default="adaptive",
         help="Voice activity detection strategy.",
     )
     parser.add_argument(
         "--noise-multiplier",
         type=float,
-        default=5.0,
+        default=8.0,
         help="Adaptive VAD start threshold multiplier over idle noise floor.",
     )
     parser.add_argument(
         "--noise-update-alpha",
         type=float,
-        default=0.05,
+        default=0.02,
         help="Adaptive VAD noise-floor smoothing factor.",
+    )
+    parser.add_argument(
+        "--noise-update-max-ratio",
+        type=float,
+        default=2.5,
+        help="Only learn idle noise from blocks within this ratio of the current noise floor.",
+    )
+    parser.add_argument(
+        "--silero-start-probability",
+        type=float,
+        default=0.50,
+        help="Silero speech probability required to start recording.",
+    )
+    parser.add_argument(
+        "--silero-stop-probability",
+        type=float,
+        default=0.35,
+        help="Silero speech probability treated as speech while recording.",
     )
     parser.add_argument(
         "--denoise",
@@ -336,47 +344,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "its default/native rate and resample to --sample-rate for ASR."
         ),
     )
-    parser.add_argument("--model", default="base", help="faster-whisper model size or path.")
-    parser.add_argument("--model-device", default="cpu", help="faster-whisper device.")
-    parser.add_argument("--compute-type", default="int8", help="faster-whisper compute type.")
-    parser.add_argument("--beam-size", type=int, default=1)
     parser.add_argument(
         "--language",
-        help="Optional language code. Omit for faster-whisper language detection.",
-    )
-    parser.add_argument(
-        "--disable-model-vad",
-        action="store_true",
-        help="Disable faster-whisper's internal VAD filter.",
-    )
-    parser.add_argument(
-        "--moonshine-language",
-        default="en",
-        help="Moonshine STT language code. Defaults to English.",
-    )
-    parser.add_argument(
-        "--moonshine-model",
-        choices=(
-            "tiny",
-            "base",
-            "tiny-streaming",
-            "base-streaming",
-            "small-streaming",
-            "medium-streaming",
-        ),
-        default="small-streaming",
-        help="Moonshine model architecture.",
-    )
-    parser.add_argument(
-        "--moonshine-update-interval",
-        type=float,
-        default=0.25,
-        help="Seconds of streamed audio between Moonshine transcript updates.",
-    )
-    parser.add_argument(
-        "--moonshine-word-timestamps",
-        action="store_true",
-        help="Ask Moonshine for word timings and print them with stream segments.",
+        help="Optional language code. Defaults to English where the provider requires one.",
     )
     parser.add_argument(
         "--stream-segments",

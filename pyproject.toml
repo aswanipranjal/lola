@@ -1,16 +1,15 @@
 [project]
 name = "lola"
 version = "0.1.0"
-description = "Add your description here"
+description = "Local-first macOS voice agent prototype with ASR, LLM planning, and bounded UI tools."
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
-    "faster-whisper>=1.1.0",
     "livekit-agents~=1.4",
-    "moonshine-voice>=0.0.62",
     "nemo-toolkit[asr]>=2.7.3",
     "numpy>=1.26",
     "sherpa-onnx>=1.13.3",
+    "silero-vad>=6.2.0",
     "sounddevice>=0.4.6",
     "tokenizers>=0.22.0,<=0.23.0",
 ]

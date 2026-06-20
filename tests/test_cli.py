@@ -1,9 +1,9 @@
 import unittest
+from contextlib import redirect_stderr
+from io import StringIO
 
 from lola.asr import (
-    FasterWhisperTranscriber,
     MicrophoneASR,
-    MoonshineMicASR,
     ParakeetTranscriber,
 )
 from lola.cli import (
@@ -28,9 +28,17 @@ class CliTest(unittest.TestCase):
                 "--mic-probe",
                 "2",
                 "--vad-mode",
-                "adaptive",
+                "silero",
+                "--start-confirm-ms",
+                "180",
                 "--noise-multiplier",
                 "6",
+                "--noise-update-max-ratio",
+                "2.0",
+                "--silero-start-probability",
+                "0.6",
+                "--silero-stop-probability",
+                "0.4",
                 "--denoise",
                 "spectral",
                 "--denoise-strength",
@@ -43,11 +51,15 @@ class CliTest(unittest.TestCase):
         self.assertEqual(args.input, "mic")
         self.assertTrue(args.debug_audio)
         self.assertEqual(args.mic_probe, 2)
-        self.assertEqual(args.vad_mode, "adaptive")
+        self.assertEqual(args.vad_mode, "silero")
         self.assertEqual(args.noise_multiplier, 6)
+        self.assertEqual(args.noise_update_max_ratio, 2.0)
+        self.assertEqual(args.silero_start_probability, 0.6)
+        self.assertEqual(args.silero_stop_probability, 0.4)
         self.assertEqual(args.denoise, "spectral")
         self.assertEqual(args.denoise_strength, 0.8)
         self.assertEqual(args.device, "0")
+        self.assertEqual(args.start_confirm_ms, 180)
 
     def test_coerces_numeric_device_to_index(self):
         self.assertEqual(_parse_device("0"), 0)
@@ -60,82 +72,17 @@ class CliTest(unittest.TestCase):
         self.assertIsNone(_parse_capture_sample_rate("native"))
         self.assertEqual(_parse_capture_sample_rate("48000"), 48_000)
 
-    def test_parses_moonshine_streaming_flags(self):
-        args = parse_args(
-            [
-                "--input",
-                "mic",
-                "--asr-provider",
-                "moonshine",
-                "--moonshine-language",
-                "en",
-                "--moonshine-model",
-                "tiny-streaming",
-                "--moonshine-update-interval",
-                "0.2",
-                "--moonshine-word-timestamps",
-                "--stream-segments",
-            ]
-        )
+    def test_rejects_disabled_asr_providers(self):
+        with redirect_stderr(StringIO()):
+            with self.assertRaises(SystemExit):
+                parse_args(["--input", "mic", "--asr-provider", "faster-whisper"])
+            with self.assertRaises(SystemExit):
+                parse_args(["--input", "mic", "--asr-provider", "moonshine"])
 
-        self.assertEqual(args.asr_provider, "moonshine")
-        self.assertEqual(args.moonshine_language, "en")
-        self.assertEqual(args.moonshine_model, "tiny-streaming")
-        self.assertEqual(args.moonshine_update_interval, 0.2)
-        self.assertTrue(args.moonshine_word_timestamps)
-        self.assertTrue(args.stream_segments)
+    def test_parakeet_is_default_mic_asr_provider(self):
+        args = parse_args(["--input", "mic"])
 
-    def test_builds_faster_whisper_mic_asr_with_model_vad_enabled(self):
-        args = parse_args(
-            [
-                "--input",
-                "mic",
-                "--asr-provider",
-                "faster-whisper",
-                "--model",
-                "base",
-                "--model-device",
-                "cpu",
-                "--compute-type",
-                "int8",
-                "--beam-size",
-                "1",
-                "--language",
-                "en",
-                "--device",
-                "0",
-            ]
-        )
-
-        asr = build_asr(args)
-
-        self.assertIsInstance(asr, MicrophoneASR)
-        self.assertIsInstance(asr._transcriber, FasterWhisperTranscriber)
-        self.assertEqual(asr._config.device, 0)
-        self.assertIsNone(asr._config.capture_sample_rate)
-        self.assertEqual(asr._transcriber._config.model_size, "base")
-        self.assertEqual(asr._transcriber._config.device, "cpu")
-        self.assertEqual(asr._transcriber._config.compute_type, "int8")
-        self.assertEqual(asr._transcriber._config.beam_size, 1)
-        self.assertEqual(asr._transcriber._config.language, "en")
-        self.assertTrue(asr._transcriber._config.vad_filter)
-
-    def test_can_disable_faster_whisper_model_vad(self):
-        args = parse_args(
-            [
-                "--input",
-                "mic",
-                "--asr-provider",
-                "faster-whisper",
-                "--disable-model-vad",
-            ]
-        )
-
-        asr = build_asr(args)
-
-        self.assertIsInstance(asr, MicrophoneASR)
-        self.assertIsInstance(asr._transcriber, FasterWhisperTranscriber)
-        self.assertFalse(asr._transcriber._config.vad_filter)
+        self.assertEqual(args.asr_provider, "parakeet")
 
     def test_builds_mic_asr_with_explicit_capture_sample_rate(self):
         args = parse_args(
@@ -143,7 +90,7 @@ class CliTest(unittest.TestCase):
                 "--input",
                 "mic",
                 "--asr-provider",
-                "faster-whisper",
+                "parakeet",
                 "--capture-sample-rate",
                 "48000",
             ]
@@ -154,38 +101,6 @@ class CliTest(unittest.TestCase):
         self.assertIsInstance(asr, MicrophoneASR)
         self.assertEqual(asr._config.sample_rate, 16_000)
         self.assertEqual(asr._config.capture_sample_rate, 48_000)
-
-    def test_builds_moonshine_streaming_mic_asr(self):
-        args = parse_args(
-            [
-                "--input",
-                "mic",
-                "--asr-provider",
-                "moonshine",
-                "--moonshine-language",
-                "en",
-                "--moonshine-model",
-                "small-streaming",
-                "--moonshine-update-interval",
-                "0.2",
-                "--moonshine-word-timestamps",
-                "--stream-segments",
-                "--debug-audio",
-                "--device",
-                "0",
-            ]
-        )
-
-        asr = build_asr(args)
-
-        self.assertIsInstance(asr, MoonshineMicASR)
-        self.assertEqual(asr._config.language, "en")
-        self.assertEqual(asr._config.model, "small-streaming")
-        self.assertEqual(asr._config.update_interval, 0.2)
-        self.assertEqual(asr._config.device, 0)
-        self.assertTrue(asr._config.debug_audio)
-        self.assertTrue(asr._config.print_stream)
-        self.assertTrue(asr._config.word_timestamps)
 
     def test_builds_parakeet_mic_asr(self):
         args = parse_args(
@@ -351,6 +266,16 @@ class CliTest(unittest.TestCase):
         args = parse_args(["--agent-max-steps", "6"])
 
         self.assertEqual(args.agent_max_steps, 6)
+
+    def test_send_confirmation_is_enabled_by_default(self):
+        args = parse_args([])
+
+        self.assertFalse(args.no_confirm_send)
+
+    def test_parses_no_confirm_send(self):
+        args = parse_args(["--no-confirm-send"])
+
+        self.assertTrue(args.no_confirm_send)
 
 
 if __name__ == "__main__":

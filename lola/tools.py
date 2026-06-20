@@ -5,9 +5,12 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+import tempfile
 from collections.abc import Callable, Sequence
+from pathlib import Path
 from typing import Any, Protocol
 from urllib.parse import urlparse
+from uuid import uuid4
 
 from .events import Intent, ToolResult
 
@@ -222,8 +225,16 @@ class AppleScriptToolExecutor:
 class PeekabooToolExecutor:
     """macOS UI automation through the local Peekaboo CLI."""
 
-    def __init__(self, run_command: RunCommand | None = None) -> None:
+    def __init__(
+        self,
+        run_command: RunCommand | None = None,
+        *,
+        screenshot_dir: str | Path | None = None,
+        include_screenshots: bool | None = None,
+    ) -> None:
         self._run_command = run_command or _default_run_command
+        self._include_screenshots = include_screenshots if include_screenshots is not None else run_command is None
+        self._screenshot_dir = Path(screenshot_dir or Path(tempfile.gettempdir()) / "lola_screenshots")
 
     def execute(self, intent: Intent) -> ToolResult:
         if intent.name == "tool_plan":
@@ -331,12 +342,14 @@ class PeekabooToolExecutor:
         observation = _parse_json_output(result.message)
         if observation is None:
             return result
+        screenshot = self._capture_screenshot(intent) if self._include_screenshots else None
         return ToolResult(
             ok=True,
             message=_summarize_peekaboo_observation(
                 observation,
                 query=intent.raw_text,
                 app=app,
+                screenshot=screenshot,
             ),
             intent=intent,
         )
@@ -362,16 +375,27 @@ class PeekabooToolExecutor:
         argv.extend(["--foreground", "--json"])
         label = element_id or target
         result = self._invoke(argv, intent, success=f"clicked {label}")
+        error_code = _peekaboo_error_code(result.message) if not result.ok else None
         if (
             not result.ok
             and target
-            and _peekaboo_error_code(result.message) == "SNAPSHOT_STALE"
+            and error_code == "SNAPSHOT_STALE"
         ):
             retry = ["peekaboo", "click", target]
             if app:
                 retry.extend(["--app", _resolve_app(app)])
             retry.extend(["--foreground", "--json"])
             result = self._invoke(retry, intent, success=f"clicked {target}")
+        elif not result.ok and snapshot and error_code == "SNAPSHOT_NOT_FOUND":
+            retry = ["peekaboo", "click"]
+            if element_id:
+                retry.extend(["--on", element_id])
+            else:
+                retry.append(target or "")
+            if app:
+                retry.extend(["--app", _resolve_app(app)])
+            retry.extend(["--snapshot", "latest", "--foreground", "--json"])
+            result = self._invoke(retry, intent, success=f"clicked {label}")
         return _compact_peekaboo_action_result(result, action="click_ui", query=intent.raw_text)
 
     def _hotkey(self, keys: str, intent: Intent, *, app: str | None) -> ToolResult:
@@ -389,10 +413,29 @@ class PeekabooToolExecutor:
         return _compact_peekaboo_action_result(result, action="type_text", query=intent.raw_text)
 
     def _open_obsidian_note(self, text: str | None, intent: Intent) -> ToolResult:
-        opened = self._open_app("Obsidian", intent)
-        if not opened.ok or text is None:
-            return opened
-        return self._paste(text, intent, app="Obsidian", success="opened new obsidian note")
+        argv: list[str] = ["osascript", "-e", _OBSIDIAN_NEW_NOTE_SCRIPT]
+        if text:
+            argv.append(text)
+        return self._invoke(argv, intent, success="opened new obsidian note")
+
+    def _capture_screenshot(self, intent: Intent) -> dict[str, str] | None:
+        try:
+            self._screenshot_dir.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            return None
+        path = self._screenshot_dir / f"screenshot_{uuid4().hex}.png"
+        result = self._run_command(["/usr/sbin/screencapture", "-x", str(path)])
+        if result.returncode != 0 or not path.exists():
+            return None
+        try:
+            if path.stat().st_size <= 0:
+                return None
+        except OSError:
+            return None
+        return {
+            "screenshot_path": str(path),
+            "screenshot_mime_type": "image/png",
+        }
 
     def _invoke(self, argv: list[str], intent: Intent, success: str) -> ToolResult:
         result = self._run_command(argv)
@@ -557,11 +600,11 @@ def _summarize_peekaboo_observation(
     *,
     query: str | None = None,
     app: str | None = None,
+    screenshot: dict[str, str] | None = None,
 ) -> str:
     snapshot = _find_first_key(observation, ("snapshot_id", "snapshotId", "snapshot", "id"))
     raw_elements = _collect_ui_elements(observation, limit=80)
     query_tokens = _query_tokens(query or "")
-    task_hints = _build_observation_task_hints(query or "", raw_elements, query_tokens, app=app)
     ranked_elements = _rank_ui_elements(raw_elements, query_tokens)
     elements = [
         _compress_ui_element(element, query_tokens)
@@ -573,6 +616,11 @@ def _summarize_peekaboo_observation(
         for element in ranked_elements
         if element.get("_score", 0) > 0
     ][:8]
+    input_candidates = [
+        _compress_ui_element(element, query_tokens)
+        for element in ranked_elements
+        if _looks_like_text_input(element)
+    ][:5]
     payload: dict[str, Any] = {
         "type": "peekaboo_observation",
         "snapshot": snapshot if isinstance(snapshot, str) and snapshot else None,
@@ -583,14 +631,15 @@ def _summarize_peekaboo_observation(
             "returned_elements": len(elements),
             "relevant_elements": len(relevant_elements),
             "ranking": (
-                "query-token overlap, regex task hints, role priority, "
-                "and visible-control usefulness"
+                "query-token overlap, role priority, and visible-control usefulness"
             ),
         },
-        "task_hints": task_hints,
+        "input_candidates": input_candidates,
         "relevant_elements": relevant_elements,
         "elements": elements,
     }
+    if screenshot:
+        payload.update(screenshot)
     return json.dumps(payload, ensure_ascii=True, separators=(",", ":"))
 
 
@@ -761,141 +810,6 @@ def _rank_ui_elements(
     )
 
 
-def _build_observation_task_hints(
-    query: str,
-    elements: list[dict[str, Any]],
-    query_tokens: set[str],
-    *,
-    app: str | None = None,
-) -> dict[str, Any]:
-    hints: dict[str, Any] = {"intent_family": _query_intent_family(query)}
-    message = _extract_message_text(query)
-    if message:
-        hints["message_text"] = message
-    recipient = _extract_recipient(query)
-    if recipient:
-        hints["recipient"] = recipient
-
-    if recipient:
-        recipient_matches = _matching_elements(elements, _label_tokens(recipient), query_tokens)
-        if recipient_matches:
-            hints["recipient_candidates"] = recipient_matches[:5]
-        active = _active_context_candidate(recipient_matches)
-        if active is not None:
-            hints["active_context"] = active
-        elif _is_slack_observation(app, elements):
-            hints["navigation_hint"] = {
-                "reason": "requested recipient is not visible in the current Slack observation",
-                "suggested_steps": [
-                    {"tool": "press_hotkey", "args": {"keys": "cmd+k", "app": "Slack"}},
-                    {"tool": "type_text", "args": {"text": recipient, "app": "Slack"}},
-                    {"tool": "press_hotkey", "args": {"keys": "enter", "app": "Slack"}},
-                    {"tool": "observe_screen", "args": {"app": "Slack"}},
-                ],
-            }
-
-    input_candidates = [
-        _compress_ui_element(element, query_tokens)
-        for element in elements
-        if _looks_like_text_input(element)
-    ][:5]
-    if input_candidates:
-        hints["input_candidates"] = input_candidates
-
-    return hints
-
-
-def _is_slack_observation(app: str | None, elements: list[dict[str, Any]]) -> bool:
-    if isinstance(app, str) and app.casefold() == "slack":
-        return True
-    return any("slack" in str(element.get("label", "")).casefold() for element in elements[:20])
-
-
-def _query_intent_family(query: str) -> str | None:
-    normalized = query.casefold()
-    if re.search(r"\b(send|text|message|dm|write)\b", normalized):
-        return "send_message"
-    if re.search(r"\b(play|listen)\b", normalized):
-        return "play_media"
-    if re.search(r"\b(search|find)\b", normalized):
-        return "search"
-    return None
-
-
-def _extract_message_text(query: str) -> str | None:
-    patterns = (
-        r"\b(?:send|text|message|dm|write)\s+(?P<message>.+?)\s+\bto\b\s+(?P<recipient>.+)$",
-        r"\bto\b\s+(?P<recipient>.+?)\s+(?:send|text|message|dm|write)\s+(?P<message>.+)$",
-    )
-    for pattern in patterns:
-        match = re.search(pattern, query, flags=re.IGNORECASE)
-        if match is None:
-            continue
-        message = _clean_extracted_phrase(match.group("message"))
-        return message or None
-    return None
-
-
-def _extract_recipient(query: str) -> str | None:
-    patterns = (
-        r"\b(?:send|text|message|dm|write)\s+.+?\s+\bto\b\s+(?P<recipient>.+)$",
-        r"\bto\b\s+(?P<recipient>.+?)\s+(?:send|text|message|dm|write)\b",
-    )
-    for pattern in patterns:
-        match = re.search(pattern, query, flags=re.IGNORECASE)
-        if match is None:
-            continue
-        recipient = _clean_extracted_phrase(match.group("recipient"))
-        if recipient:
-            return recipient
-    return None
-
-
-def _clean_extracted_phrase(value: str) -> str:
-    return re.sub(r"\s+", " ", value.strip(" \t\r\n.,!?;:\"'")).strip()
-
-
-def _matching_elements(
-    elements: list[dict[str, Any]],
-    target_tokens: set[str],
-    query_tokens: set[str],
-) -> list[dict[str, Any]]:
-    if not target_tokens:
-        return []
-    matches: list[dict[str, Any]] = []
-    for element in elements:
-        label = str(element.get("label", ""))
-        label_tokens = _label_tokens(label)
-        overlap = sorted(token for token in target_tokens if token in label_tokens)
-        if not overlap:
-            continue
-        item = dict(element)
-        item["_matched_terms"] = overlap
-        score = len(overlap) * 10
-        role = str(item.get("role", "")).casefold()
-        if role in {"button", "checkbox", "menuitem", "menu item"}:
-            score += 3
-        if _looks_like_root_window(label, item):
-            score -= 6
-        if item.get("id"):
-            score += 1
-        item["_score"] = score
-        matches.append(_compress_ui_element(item, query_tokens | target_tokens))
-    return sorted(matches, key=lambda item: -int(item.get("score", 0)))
-
-
-def _active_context_candidate(elements: list[dict[str, Any]]) -> dict[str, Any] | None:
-    for element in elements:
-        label = str(element.get("label", ""))
-        role = str(element.get("role", "")).casefold()
-        if role in {"group", "other", "window"} and re.search(r"\b(dm|chat|conversation)\b", label, re.IGNORECASE):
-            return {
-                "label": _compress_label(label, _label_tokens(label)),
-                "reason": "screen title or main container matches requested recipient",
-            }
-    return None
-
-
 def _looks_like_text_input(element: dict[str, Any]) -> bool:
     role = str(element.get("role", "")).casefold()
     label = str(element.get("label", "")).casefold()
@@ -920,10 +834,14 @@ def _compress_ui_element(
     element: dict[str, Any],
     query_tokens: set[str],
 ) -> dict[str, Any]:
-    compressed: dict[str, Any] = {"label": _compress_label(str(element["label"]), query_tokens)}
+    label = str(element["label"])
+    compressed: dict[str, Any] = {"label": _compress_label(label, query_tokens)}
     for key in ("id", "role", "bounds"):
         if key in element:
             compressed[key] = element[key]
+    if _looks_like_root_window(label, element):
+        compressed["clickable"] = False
+        compressed["ui_kind"] = "root_container"
     matched_terms = element.get("_matched_terms")
     if isinstance(matched_terms, list) and matched_terms:
         compressed["matched_terms"] = [

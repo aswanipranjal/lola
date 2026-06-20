@@ -1,186 +1,144 @@
 # Tool Call Options
 
-How the LLM-generated `tool_plan` intent gets turned into real actions on the
-host, and how that design compares to Claude's computer use.
+This document describes how Lola turns an LLM-generated plan into local macOS
+actions, and how that relates to computer-use style agents.
 
-## Current state
+## Current Shape
 
-- `OllamaIntentParser` returns `Intent(name="tool_plan", slots={steps: [{tool, args}, ...]})`,
-  validated against an allowlist (`open_app`, `open_brave_browser`, `open_tab`,
-  `open_gmail`, `click`, `type_text`).
-- `DryRunToolExecutor` understands `tool_plan` and prints the steps.
-- `AppleScriptToolExecutor` does **not** understand `tool_plan` at all — it only
-  handles single-step intents (`open_app`, `type_text`, `click`, `noop`). A real
-  plan hits `unknown intent: tool_plan` and never executes.
+```text
+transcript
+-> planner returns tool_plan JSON
+-> validator checks bounded tool registry
+-> AgentRuntime executes one step
+-> ToolExecutor performs local side effect
+-> result returns to planner context
+```
 
-So the missing piece is plan-aware execution: iterate steps and dispatch each by
-tool name.
+The planner does not get arbitrary shell, arbitrary AppleScript, or raw
+coordinate-click access.
 
-## How to actually do things on macOS
+## Active Tool Surface
 
-Three primitives, picked per action by what's most reliable:
+The bounded tools are defined in `lola/tool_registry.py`:
 
-1. **`/usr/bin/open -a "<App>"`** — canonical macOS launcher. Activates the app,
-   launches it if not running. Fastest, no AppleScript round-trip.
-2. **`/usr/bin/open -a "<App>" <url>`** — same call also opens a URL in that
-   specific browser. One shell call covers `open_brave_browser`, `open_tab`,
-   and `open_gmail` without needing keystroke injection (`cmd+t`, type URL,
-   enter), which is fragile because it depends on the browser window being
-   focus-ready.
-3. **AppleScript `tell application "X" to activate` / `keystroke "v" using
-   command down`** — keep AppleScript for things `open` can't do:
-   clipboard-paste typing, future click-by-coordinates, system-level keystrokes.
-
-Per-tool mapping:
-
-| tool | implementation |
+| Tool | Purpose |
 | --- | --- |
-| `open_app` | `open -a "<resolved app name>"` (reuse `_title_app` alias table) |
-| `open_brave_browser` | `open -a "Brave Browser"` |
-| `open_tab` | `open [-a <browser>] <url>` with `http(s)://` allowlist |
-| `open_gmail` | `open -a "Brave Browser" https://mail.google.com` (macro) |
-| `type_text` | AppleScript clipboard + cmd+V (current impl) |
-| `click` | unimplemented — needs target resolver (Talon / AX API), return `not_yet_implemented` cleanly |
+| `open_app(app)` | Open or focus an installed macOS app. |
+| `open_brave_browser()` | Open/focus Brave Browser. |
+| `open_tab(url, browser?)` | Open an http/https URL, optionally in a named browser. |
+| `open_gmail()` | Open Gmail in Brave Browser. |
+| `open_obsidian_note(text?)` | Open Obsidian and create a new note. |
+| `dictate_append(text)` | Append dictated text to the current text target. |
+| `type_text(text)` | Paste text into the current focused UI element. |
+| `observe_screen(app?)` | Capture UI state with Peekaboo. |
+| `click_ui(target?, element_id?, snapshot?, app?)` | Click a visible UI element through Peekaboo. |
+| `press_hotkey(keys, app?)` | Press a keyboard shortcut. |
+| `click(target)` | Legacy alias; prefer `click_ui`. |
 
-## Architecture
+## Executors
 
-```
-ToolExecutor (Protocol)
-├─ DryRunToolExecutor  (existing)
-└─ MacToolExecutor     (new — replaces AppleScriptToolExecutor)
-    ├─ handles `tool_plan` intent by iterating steps
-    ├─ dispatches each step by tool name to a handler
-    └─ aggregates per-step ToolResult into one ToolResult for the plan
-```
-
-`AppleScriptToolExecutor` is no longer an accurate name once half the calls
-are shell `open`. Rename to `MacToolExecutor` (AppleScript becomes one of
-several backends it uses internally).
-
-## Design decisions
-
-1. **Macros vs generic tools.** `open_gmail` is a hardcoded macro for
-   `open_tab(url=https://mail.google.com, browser=brave)`. Keep it for now —
-   smaller surface for the LLM to choose correctly, and the Ollama system
-   prompt is already written around it. `open_tab` covers everything else.
-
-2. **Executor-internal plan iteration.** `DryRunToolExecutor` already iterates
-   `tool_plan.steps` internally; `MacToolExecutor` should follow that pattern
-   rather than having `IntentToolOrchestrator` unroll the plan. Reason: each
-   backend owns its own sequencing / cancellation / confirmation policy. The
-   LiveKit runtime already cancels the active tool task on new speech, so the
-   plan loop should check a cancel signal between steps.
-
-3. **Per-tool arg validation at execution time.** The Ollama validator only
-   checks `tool ∈ allowlist`; args are an open dict. Add per-tool arg
-   validation in the executor right before dispatch:
-   - `open_tab` requires `url`, must be `http://` or `https://`
-   - `type_text` requires non-empty `text`
-   - `open_app` requires `app`
-   A bad-args failure aborts the plan with a clean `ToolResult`.
-
-4. **Failure semantics.** If step 2 of 3 fails, abort remaining steps and
-   return one aggregated `ToolResult` listing which steps ran and which
-   failed. User can just say the command again — no retry/continue logic.
-
-5. **`needs_confirmation`.** The Ollama schema exposes it; nothing honors it.
-   Cheapest first move: if `needs_confirmation=True`, dry-run the steps and
-   log the `clarifying_question` instead of executing. Real spoken
-   confirmation needs TTS we don't have yet.
-
-6. **Security on `open_tab(url)`.** The LLM could produce `file://`,
-   `javascript:`, or `data:` URLs. Allowlist schemes to `http` / `https`
-   only and reject otherwise.
-
-## How Claude's computer use compares
-
-For reference, the opposite end of the design axis. Claude's computer use
-(docs: `https://platform.claude.com/docs/en/agents-and-tools/tool-use/computer-use-tool`)
-is **client-hosted** — Anthropic ships the model and tool definition, you
-provide the desktop environment and the harness that executes actions.
-
-**Tool declaration** (Anthropic-defined, schema-less from your side):
-
-```json
-{
-  "type": "computer_20251124",
-  "name": "computer",
-  "display_width_px": 1024,
-  "display_height_px": 768,
-  "display_number": 1,
-  "enable_zoom": false
-}
-```
-
-Behind beta header `computer-use-2025-11-24` (or `computer_20250124` /
-`computer-use-2025-01-24` for older models). Composes with the bash and
-text_editor tools as siblings — same request can declare all three and the
-model picks per step.
-
-**Action primitives are intentionally low-level — no app-specific actions:**
-
-- `screenshot` — capture the display
-- `left_click` / `right_click` / `middle_click` / `double_click` / `triple_click` at `[x, y]`
-- `left_click_drag` between coords
-- `mouse_move` to coords
-- `left_mouse_down` / `left_mouse_up` — fine-grained click
-- `type` (text string), `key` (combo like `ctrl+s`), `hold_key` (with duration)
-- `scroll` with `scroll_direction` + `scroll_amount`
-- `wait`, `cursor_position`
-- `zoom` (only when `enable_zoom: true` is set on the newer tool version)
-- Modifier keys ride on click/scroll via a `text: "shift"` parameter
-
-No `open_brave_browser`, no `open_gmail`. The model navigates the UI by looking
-at screenshots.
-
-**Agent loop is standard tool use:**
-
-```
-user message → model emits tool_use (e.g. screenshot)
-             → harness executes, returns tool_result (often an image block)
-             → model emits next tool_use (e.g. left_click [x,y])
-             → ... loop until stop_reason == "end_turn"
-```
-
-Reference implementation: Docker container with Xvfb (virtual X11) + xdotool
-at `anthropic-quickstarts/computer-use-demo`.
-
-## Where Lola sits on this axis
-
-| | Lola (tool_plan today) | Claude computer use |
+| Executor | CLI flag | Use |
 | --- | --- | --- |
-| Primitives | High-level named macros (`open_brave_browser`, `open_gmail`) | Low-level mouse/keyboard/screenshot |
-| Decision input | Voice transcript | Screenshots |
-| Validation | LLM output validated against allowlist | None — model can click anywhere |
-| Execution | Deterministic shell/AppleScript per macro | Coordinate-level OS automation |
-| Cost per action | One shell call | Round-trip to LLM with image tokens, every step |
-| Generality | Limited to enumerated actions | Anything visible on screen |
+| Dry run | `--tools dry-run` | Debug planning without side effects. |
+| Peekaboo | `--tools peekaboo` | Active UI automation path. |
+| AppleScript | `--tools applescript` | Legacy/simple macOS automation path. |
 
-Structural pattern is identical: model emits a structured tool call → harness
-dispatches by name → returns a result → repeat. The `IntentToolOrchestrator` +
-tool-name → handler map is the same shape as Anthropic's reference harness.
+Peekaboo is the current primary executor because it can observe UI structure
+and target elements by id/snapshot, not just fire blind keystrokes.
 
-## Layered path forward
+## Runtime Policies
 
-Don't copy computer use wholesale. Layer:
+The LLM decides intent and next tool. The runtime enforces generic policies:
 
-1. **Named macros for the common cases (what we have).** Cheap, deterministic,
-   voice-friendly, no vision tokens, runs in milliseconds. Covers most "open
-   X" / "go to Y" intents.
-2. **Add a `computer_use`-style fallback tool later** — when the user wants
-   something not pre-named ("click the 'unsubscribe' link in this Gmail
-   message"). The Ollama plan schema already supports this — `tool_plan`
-   steps are `{tool, args}`, so a `computer` tool with `{action, x, y, ...}`
-   args would slot in alongside the existing allowlist.
+- Execute one visual step at a time.
+- Force `observe_screen` after `click_ui`.
+- Block `type_text` unless text entry appears ready.
+- Ignore stale observations from the wrong app.
+- Require native confirmation before sending drafted messages.
+- Force Enter after successful search text when the task frame is search-like.
 
-Don't build this yet. Wire the named-macro execution (the `MacToolExecutor`
-above) first, live with it, add the coordinate-level fallback only when a
-real task requires it.
+These are guardrails, not deterministic app flows.
 
-## Agent loop, later
+## App-Specific Tools vs App-Specific Flows
 
-Current Lola is one-shot: voice → plan → execute steps → done. Claude's
-agent loop (model returns tool_use → execute → return tool_result → re-prompt)
-is more powerful for multi-step tasks where step N depends on what step N-1
-returned ("read the latest email and reply to it"). Worth keeping in mind,
-not worth building until there's a concrete task that requires it.
+App-specific tools can be acceptable when they are stable, bounded shortcuts:
+
+- `open_gmail()` opens a known URL in Brave.
+- `open_obsidian_note(text?)` creates a note through the local app path.
+
+Avoid app-specific flows such as:
+
+```text
+if WhatsApp then click element X, type Y, press Enter
+```
+
+Those overfit quickly. The preferred pattern is:
+
+```text
+observe
+-> LLM chooses one step
+-> execute
+-> observe
+-> LLM chooses next step
+```
+
+## Claude Computer-Use Inspiration
+
+Claude's computer-use approach is lower-level:
+
+```text
+model asks for screenshot
+-> harness returns image
+-> model chooses click/key/type/scroll
+-> harness executes
+-> repeat
+```
+
+Its primitives are things like:
+
+- screenshot
+- click at coordinates
+- type text
+- press key
+- scroll
+- wait
+
+Lola currently sits one level higher:
+
+- It uses accessibility/Peekaboo observations instead of raw screenshots by
+  default.
+- It targets UI elements by id/snapshot when possible.
+- It keeps a smaller, safer tool registry.
+- It only uses local side effects exposed by the chosen executor.
+
+The useful idea from computer use is the loop:
+
+```text
+observe -> act -> observe -> act
+```
+
+That is now the core of `AgentRuntime`.
+
+## Future Screenshot/OCR Fallback
+
+Some apps expose weak accessibility trees. Spotify is an example: Peekaboo may
+see generic groups and menu items but not the search box or song result.
+
+The next fallback layer should be explicit and bounded:
+
+- `screenshot`
+- `wait`
+- `scroll`
+- `click_coordinate`
+- `double_click_coordinate`
+
+Coordinate tools should require a fresh screenshot/observation and must be
+followed by another observation. Do not give the model unrestricted coordinate
+control as the default path.
+
+## Privacy
+
+Peekaboo observations can contain names, message previews, email subjects, URLs,
+and app labels. OpenAI planning currently receives compressed observation text,
+not raw screenshots. Before adding screenshot/OCR fallback or using this on
+sensitive screens, add a local redaction layer.

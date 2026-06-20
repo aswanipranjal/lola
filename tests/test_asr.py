@@ -1,3 +1,6 @@
+import contextlib
+import io
+import sys
 import unittest
 from dataclasses import dataclass
 from pathlib import Path
@@ -16,6 +19,7 @@ from lola.asr import (
     ParakeetTranscriber,
     SherpaConfig,
     SherpaStreamingASR,
+    SileroVAD,
     SpectralNoiseReducer,
     UtteranceSegmenter,
     _resolve_capture_sample_rate,
@@ -31,6 +35,7 @@ class UtteranceSegmenterTest(unittest.TestCase):
             block_ms=100,
             start_threshold=0.05,
             stop_threshold=0.03,
+            start_confirm_ms=100,
             silence_ms=200,
             min_speech_ms=100,
         )
@@ -69,6 +74,46 @@ class UtteranceSegmenterTest(unittest.TestCase):
         self.assertTrue(near_speech.is_start)
         self.assertIsNotNone(near_speech.noise_floor)
 
+    def test_adaptive_vad_does_not_learn_loud_outliers_as_noise(self):
+        vad = AdaptiveEnergyVAD(
+            min_start_threshold=0.050,
+            min_stop_threshold=0.030,
+            noise_multiplier=10.0,
+            noise_update_alpha=0.5,
+            noise_update_max_ratio=2.5,
+        )
+
+        baseline = vad.analyze([0.007] * 100, recording=False)
+        outlier = vad.analyze([0.055] * 100, recording=False)
+        speech = vad.analyze([0.082] * 100, recording=False)
+
+        self.assertFalse(baseline.is_start)
+        self.assertFalse(outlier.is_start)
+        self.assertLess(outlier.start_threshold, 0.080)
+        self.assertTrue(speech.is_start)
+
+    def test_silero_vad_uses_speech_probability(self):
+        model = FakeSileroModel([0.20, 0.70, 0.40])
+        vad = SileroVAD(
+            sample_rate=16_000,
+            start_probability=0.50,
+            stop_probability=0.35,
+            model_factory=lambda: model,
+        )
+
+        silence = vad.analyze([0.0] * 480, recording=False)
+        speech_start = vad.analyze([0.1] * 480, recording=False)
+        speech_continue = vad.analyze([0.03] * 480, recording=True)
+
+        self.assertFalse(silence.is_start)
+        self.assertFalse(silence.is_speech)
+        self.assertTrue(speech_start.is_start)
+        self.assertTrue(speech_start.is_speech)
+        self.assertFalse(speech_continue.is_start)
+        self.assertTrue(speech_continue.is_speech)
+        self.assertEqual(model.sample_rates, [16_000, 16_000, 16_000])
+        self.assertEqual(model.window_lengths, [512, 512, 512])
+
 
 class MicrophoneASRTest(unittest.TestCase):
     def test_transcribes_emitted_utterances(self):
@@ -77,6 +122,7 @@ class MicrophoneASRTest(unittest.TestCase):
             block_ms=100,
             start_threshold=0.05,
             stop_threshold=0.03,
+            start_confirm_ms=100,
             silence_ms=100,
             min_speech_ms=100,
             vad_mode="fixed",
@@ -96,6 +142,56 @@ class MicrophoneASRTest(unittest.TestCase):
 
         self.assertEqual(len(segments), 1)
         self.assertEqual(segments[0].text, "lola open safari")
+
+    def test_requires_sustained_start_before_recording(self):
+        config = MicrophoneConfig(
+            sample_rate=1_000,
+            block_ms=30,
+            start_threshold=0.05,
+            stop_threshold=0.03,
+            start_confirm_ms=90,
+            silence_ms=60,
+            min_speech_ms=30,
+            vad_mode="fixed",
+        )
+        segmenter = UtteranceSegmenter(config)
+
+        self.assertIsNone(segmenter.accept([0.1] * 30))
+        self.assertIsNone(segmenter.accept([0.0] * 30))
+        self.assertIsNone(segmenter.accept([0.0] * 30))
+        self.assertIsNone(segmenter.accept([0.1] * 30))
+        self.assertIsNone(segmenter.accept([0.1] * 30))
+        self.assertIsNone(segmenter.accept([0.1] * 30))
+        self.assertIsNone(segmenter.accept([0.0] * 30))
+        utterance = segmenter.accept([0.0] * 30)
+
+        self.assertIsNotNone(utterance)
+        assert utterance is not None
+        self.assertEqual(len(utterance.samples), 150)
+
+    def test_start_confirmation_tolerates_short_speech_valley(self):
+        config = MicrophoneConfig(
+            sample_rate=1_000,
+            block_ms=30,
+            start_threshold=0.08,
+            stop_threshold=0.03,
+            start_confirm_ms=90,
+            silence_ms=60,
+            min_speech_ms=30,
+            vad_mode="fixed",
+        )
+        segmenter = UtteranceSegmenter(config)
+
+        self.assertIsNone(segmenter.accept([0.1] * 30))
+        self.assertIsNone(segmenter.accept([0.04] * 30))
+        self.assertIsNone(segmenter.accept([0.0] * 30))
+        self.assertIsNone(segmenter.accept([0.04] * 30))
+        self.assertIsNone(segmenter.accept([0.0] * 30))
+        utterance = segmenter.accept([0.0] * 30)
+
+        self.assertIsNotNone(utterance)
+        assert utterance is not None
+        self.assertEqual(len(utterance.samples), 180)
 
     def test_resamples_capture_blocks_to_processing_rate(self):
         samples = tuple(float(index) for index in range(12))
@@ -182,6 +278,24 @@ class ParakeetTranscriberTest(unittest.TestCase):
         self.assertEqual(model.device, "cpu")
         self.assertEqual(model.batch_size, 1)
         self.assertTrue(model.wav_seen)
+
+    def test_suppresses_noisy_nemo_output(self):
+        model = FakeNoisyParakeetModel()
+        transcriber = ParakeetTranscriber(
+            ParakeetConfig(model_name="nvidia/parakeet-test", device="cpu", language="en"),
+            model_factory=model,
+        )
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            segment = transcriber.transcribe(
+                AudioUtterance(samples=(0.1, -0.2, 0.3), sample_rate=16_000)
+            )
+
+        self.assertIsNotNone(segment)
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertEqual(stderr.getvalue(), "")
 
 
 class MoonshineEventSinkTest(unittest.TestCase):
@@ -289,6 +403,27 @@ class FakeParakeetModel:
         self.batch_size = batch_size
         self.wav_seen = Path(audio[0]).is_file()
         return [FakeParakeetResult(" open brave browser ")]
+
+
+class FakeNoisyParakeetModel(FakeParakeetModel):
+    def transcribe(self, audio, batch_size=1):
+        print("[NeMo W 2026-06-21 04:33:53 dataloader:826] noisy warning")
+        print("Transcribing: 1it [00:00,  2.42it/s]", file=sys.stderr)
+        return super().transcribe(audio, batch_size=batch_size)
+
+
+class FakeSileroModel:
+    def __init__(self, probabilities: list[float]) -> None:
+        self._probabilities = list(probabilities)
+        self.sample_rates: list[int] = []
+        self.window_lengths: list[int] = []
+
+    def __call__(self, tensor, sample_rate: int) -> float:
+        self.sample_rates.append(sample_rate)
+        self.window_lengths.append(len(tensor))
+        if not self._probabilities:
+            return 0.0
+        return self._probabilities.pop(0)
 
 
 @dataclass(frozen=True)

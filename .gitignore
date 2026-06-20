@@ -5,13 +5,31 @@ build/
 dist/
 wheels/
 *.egg-info
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+coverage.xml
+htmlcov/
 
 # Virtual environments
-.venv
+.venv/
 .env
+.env.*
+!.env.example
 
 # Local model downloads
 models/
+
+# Local smoke/debug scripts
+scratch/
+
+# Logs and temporary files
+*.log
+*.tmp
+
+# macOS/editor metadata
+.DS_Store
 
 # Editor/project metadata
 .idea/

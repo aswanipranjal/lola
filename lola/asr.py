@@ -7,6 +7,9 @@ VAD, and model choices are finalized.
 
 from __future__ import annotations
 
+import contextlib
+import io
+import logging
 import math
 import os
 import queue
@@ -65,16 +68,20 @@ class MicrophoneConfig:
     sample_rate: int = 16_000
     capture_sample_rate: int | None = None
     block_ms: int = 30
-    start_threshold: float = 0.015
-    stop_threshold: float = 0.010
+    start_threshold: float = 0.035
+    stop_threshold: float = 0.020
+    start_confirm_ms: int = 120
     silence_ms: int = 700
     min_speech_ms: int = 250
     max_utterance_ms: int = 12_000
     device: int | str | None = None
     debug_audio: bool = False
     vad_mode: str = "adaptive"
-    noise_multiplier: float = 5.0
-    noise_update_alpha: float = 0.05
+    noise_multiplier: float = 8.0
+    noise_update_alpha: float = 0.02
+    noise_update_max_ratio: float = 2.5
+    silero_start_probability: float = 0.50
+    silero_stop_probability: float = 0.35
     denoise_mode: str = "off"
     denoise_strength: float = 1.0
     denoise_min_gain: float = 0.15
@@ -97,6 +104,14 @@ class MicrophoneConfig:
         return max(1, math.ceil(self.silence_ms / self.block_ms))
 
     @property
+    def start_confirm_blocks(self) -> int:
+        return max(1, math.ceil(self.start_confirm_ms / self.block_ms))
+
+    @property
+    def start_confirm_speech_blocks(self) -> int:
+        return max(1, math.ceil(self.start_confirm_blocks * 0.5))
+
+    @property
     def min_speech_samples(self) -> int:
         return int(self.sample_rate * self.min_speech_ms / 1000)
 
@@ -113,6 +128,7 @@ class VADDecision:
     noise_floor: float | None
     is_start: bool
     is_speech: bool
+    speech_probability: float | None = None
 
 
 class AudioPreprocessor(Protocol):
@@ -157,11 +173,13 @@ class AdaptiveEnergyVAD(VAD):
         min_stop_threshold: float,
         noise_multiplier: float,
         noise_update_alpha: float,
+        noise_update_max_ratio: float = 2.5,
     ) -> None:
         self._min_start_threshold = min_start_threshold
         self._min_stop_threshold = min_stop_threshold
         self._noise_multiplier = noise_multiplier
         self._noise_update_alpha = noise_update_alpha
+        self._noise_update_max_ratio = max(1.0, noise_update_max_ratio)
         self._noise_floor: float | None = None
 
     def analyze(self, samples: Iterable[float], recording: bool) -> VADDecision:
@@ -180,7 +198,11 @@ class AdaptiveEnergyVAD(VAD):
         is_start = level >= start_threshold
         is_speech = level >= stop_threshold
 
-        if not recording and not is_start:
+        can_update_noise = level <= max(
+            self._noise_floor * self._noise_update_max_ratio,
+            self._min_stop_threshold,
+        )
+        if not recording and not is_start and can_update_noise:
             self._noise_floor = _smooth(
                 previous=self._noise_floor,
                 current=max(level, 0.00001),
@@ -195,6 +217,76 @@ class AdaptiveEnergyVAD(VAD):
             is_start=is_start,
             is_speech=is_speech,
         )
+
+
+class SileroVAD(VAD):
+    """Neural speech-probability VAD backed by silero-vad."""
+
+    def __init__(
+        self,
+        sample_rate: int,
+        start_probability: float,
+        stop_probability: float,
+        model_factory: Callable[[], Any] | None = None,
+    ) -> None:
+        if sample_rate not in {8_000, 16_000}:
+            raise ValueError("Silero VAD supports only 8000 Hz and 16000 Hz audio")
+        self._sample_rate = sample_rate
+        self._start_probability = min(1.0, max(0.0, start_probability))
+        self._stop_probability = min(1.0, max(0.0, stop_probability))
+        self._model_factory = model_factory
+        self._model: Any | None = None
+        self._torch: Any | None = None
+        self._window_size = 512 if sample_rate == 16_000 else 256
+        self._history: list[float] = []
+
+    def analyze(self, samples: Iterable[float], recording: bool) -> VADDecision:
+        values = tuple(_flatten(samples))
+        level = rms(values)
+        probability = self._speech_probability(values)
+        return VADDecision(
+            rms=level,
+            start_threshold=self._start_probability,
+            stop_threshold=self._stop_probability,
+            noise_floor=None,
+            is_start=probability >= self._start_probability,
+            is_speech=probability >= self._stop_probability,
+            speech_probability=probability,
+        )
+
+    def _speech_probability(self, samples: tuple[float, ...]) -> float:
+        self._history.extend(samples)
+        if len(self._history) > self._window_size:
+            self._history = self._history[-self._window_size :]
+
+        window = self._history
+        if len(window) < self._window_size:
+            window = [0.0] * (self._window_size - len(window)) + window
+
+        model = self._get_model()
+        torch = self._get_torch()
+        tensor = torch.as_tensor(window, dtype=torch.float32)
+        with torch.no_grad():
+            output = model(tensor, self._sample_rate)
+        return _coerce_probability(output)
+
+    def _get_model(self) -> Any:
+        if self._model is None:
+            factory = self._model_factory or _load_silero_vad_model_factory()
+            self._model = factory()
+        return self._model
+
+    def _get_torch(self) -> Any:
+        if self._torch is None:
+            try:
+                import torch
+            except ImportError as exc:
+                raise RuntimeError(
+                    "Silero VAD requires the optional 'torch' dependency. "
+                    "Install project dependencies before using --vad-mode silero."
+                ) from exc
+            self._torch = torch
+        return self._torch
 
 
 class NoOpAudioPreprocessor:
@@ -270,7 +362,12 @@ class UtteranceSegmenter:
         self._preprocessor = preprocessor or NoOpAudioPreprocessor()
         self._recording = False
         self._silence_blocks = 0
+        self._start_blocks = 0
+        self._pending_blocks = 0
+        self._pending_speech_blocks = 0
+        self._pending_gap_blocks = 0
         self._buffer: list[float] = []
+        self._pending_start_buffer: list[float] = []
         self._blocks_seen = 0
         self._last_level_log = 0.0
 
@@ -286,20 +383,53 @@ class UtteranceSegmenter:
         decision = self._vad.analyze(samples, recording=self._recording)
         self._log_level(decision)
 
+        started_with_pending = False
         if not self._recording:
-            if not decision.is_start:
+            if not decision.is_start and not self._pending_start_buffer:
                 self._preprocessor.observe_noise(samples)
+                return None
+
+            if not decision.is_speech:
+                self._pending_gap_blocks += 1
+                if self._pending_gap_blocks > 1:
+                    self._reset_pending_start()
+                    self._preprocessor.observe_noise(samples)
+                    return None
+            else:
+                self._pending_gap_blocks = 0
+
+            if decision.is_start:
+                self._start_blocks += 1
+            if decision.is_speech:
+                self._pending_speech_blocks += 1
+            self._pending_blocks += 1
+            self._pending_start_buffer.extend(samples)
+            if self._pending_blocks < self._config.start_confirm_blocks:
+                return None
+            if (
+                self._start_blocks < 1
+                or self._pending_speech_blocks < self._config.start_confirm_speech_blocks
+            ):
+                self._reset_pending_start()
                 return None
             self._recording = True
             self._silence_blocks = 0
-            self._buffer = []
+            self._buffer = list(self._pending_start_buffer)
+            confirmed_start_blocks = self._start_blocks
+            confirmed_speech_blocks = self._pending_speech_blocks
+            self._reset_pending_start()
+            started_with_pending = True
             if self._config.debug_audio:
                 print(
                     f"vad: speech started rms={decision.rms:.5f} "
-                    f"start={decision.start_threshold:.5f}"
+                    f"start={decision.start_threshold:.5f} "
+                    f"confirmed_blocks={self._config.start_confirm_blocks} "
+                    f"start_blocks={confirmed_start_blocks} "
+                    f"speech_blocks={confirmed_speech_blocks}"
                 )
 
-        self._buffer.extend(samples)
+        if not started_with_pending:
+            self._buffer.extend(samples)
 
         if decision.is_speech:
             self._silence_blocks = 0
@@ -338,8 +468,16 @@ class UtteranceSegmenter:
         )
         self._recording = False
         self._silence_blocks = 0
+        self._reset_pending_start()
         self._buffer = []
         return utterance
+
+    def _reset_pending_start(self) -> None:
+        self._start_blocks = 0
+        self._pending_blocks = 0
+        self._pending_speech_blocks = 0
+        self._pending_gap_blocks = 0
+        self._pending_start_buffer = []
 
     def _log_level(self, decision: VADDecision) -> None:
         if not self._config.debug_audio:
@@ -354,10 +492,16 @@ class UtteranceSegmenter:
                 if decision.noise_floor is None
                 else f"{decision.noise_floor:.5f}"
             )
+            speech_probability = (
+                ""
+                if decision.speech_probability is None
+                else f" speech_p={decision.speech_probability:.3f}"
+            )
             print(
                 f"audio: rms={decision.rms:.5f} state={state} "
                 f"noise={noise} start={decision.start_threshold:.5f} "
                 f"stop={decision.stop_threshold:.5f}"
+                f"{speech_probability}"
             )
 
 
@@ -925,7 +1069,8 @@ class ParakeetTranscriber:
         model = self._get_model()
         path = _write_temp_wav(utterance)
         try:
-            result = model.transcribe([path], batch_size=self._config.batch_size)
+            with _suppress_noisy_asr_output():
+                result = model.transcribe([path], batch_size=self._config.batch_size)
         finally:
             try:
                 os.unlink(path)
@@ -1068,6 +1213,13 @@ def build_vad(config: MicrophoneConfig) -> VAD:
             min_stop_threshold=config.stop_threshold,
             noise_multiplier=config.noise_multiplier,
             noise_update_alpha=config.noise_update_alpha,
+            noise_update_max_ratio=config.noise_update_max_ratio,
+        )
+    if config.vad_mode == "silero":
+        return SileroVAD(
+            sample_rate=config.sample_rate,
+            start_probability=config.silero_start_probability,
+            stop_probability=config.silero_stop_probability,
         )
     raise ValueError(f"unknown VAD mode: {config.vad_mode}")
 
@@ -1111,6 +1263,7 @@ def _load_faster_whisper_model_factory() -> Callable[..., Any]:
 
 
 def _load_parakeet_model_factory() -> Callable[..., Any]:
+    _configure_nemo_logging()
     try:
         from nemo.collections.asr.models import ASRModel
     except ImportError as exc:
@@ -1119,7 +1272,39 @@ def _load_parakeet_model_factory() -> Callable[..., Any]:
             "`nemo-toolkit[asr]` and ensure NeMo's dependencies are compatible. "
             f"Original import error: {exc}"
         ) from exc
-    return ASRModel.from_pretrained
+
+    def from_pretrained_quiet(*args: Any, **kwargs: Any) -> Any:
+        _configure_nemo_logging()
+        with _suppress_noisy_asr_output():
+            return ASRModel.from_pretrained(*args, **kwargs)
+
+    return from_pretrained_quiet
+
+
+def _configure_nemo_logging() -> None:
+    os.environ.setdefault("NEMO_LOG_LEVEL", "ERROR")
+    for logger_name in (
+        "nemo",
+        "nemo_logger",
+        "lightning",
+        "pytorch_lightning",
+    ):
+        logging.getLogger(logger_name).setLevel(logging.ERROR)
+    try:
+        from nemo.utils import logging as nemo_logging
+    except Exception:
+        return
+    try:
+        nemo_logging.set_verbosity(logging.ERROR)
+        nemo_logging.remove_stream_handlers()
+    except Exception:
+        return
+
+
+@contextlib.contextmanager
+def _suppress_noisy_asr_output() -> Iterator[None]:
+    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        yield
 
 
 def _load_moonshine_mic_transcriber() -> Callable[..., Any]:
@@ -1232,6 +1417,32 @@ def _to_float32_array(samples: tuple[float, ...]) -> Any:
             "Install project dependencies before using microphone input."
         ) from exc
     return np.asarray(samples, dtype=np.float32)
+
+
+def _load_silero_vad_model_factory() -> Callable[[], Any]:
+    try:
+        from silero_vad import load_silero_vad
+    except ImportError as exc:
+        raise RuntimeError(
+            "Silero VAD requires the optional 'silero-vad' dependency. "
+            "Install project dependencies before using --vad-mode silero."
+        ) from exc
+    return load_silero_vad
+
+
+def _coerce_probability(output: Any) -> float:
+    value = output
+    if isinstance(value, list | tuple):
+        if not value:
+            return 0.0
+        value = value[0]
+    if hasattr(value, "item"):
+        value = value.item()
+    try:
+        probability = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    return min(1.0, max(0.0, probability))
 
 
 def _write_temp_wav(utterance: AudioUtterance) -> str:

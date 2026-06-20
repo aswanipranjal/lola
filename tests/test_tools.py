@@ -1,7 +1,9 @@
 import json
 import subprocess
+import tempfile
 import unittest
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from lola.events import Intent
 from lola.tools import AppleScriptToolExecutor, DryRunToolExecutor, PeekabooToolExecutor
@@ -462,6 +464,88 @@ class PeekabooToolExecutorTest(unittest.TestCase):
             ],
         )
 
+    def test_click_ui_retries_latest_when_snapshot_is_not_found(self):
+        missing = (
+            b'{"success":false,"error":{"code":"SNAPSHOT_NOT_FOUND",'
+            b'"message":"Snapshot not found or expired"}}'
+        )
+        first_click = (
+            "peekaboo",
+            "click",
+            "--on",
+            "elem_15",
+            "--app",
+            "Brave Browser",
+            "--snapshot",
+            "snap-expired",
+            "--foreground",
+            "--json",
+        )
+        runner = FakeRunner(failures={first_click: (1, missing)})
+        executor = PeekabooToolExecutor(run_command=runner)
+
+        result = executor.execute(
+            Intent(
+                name="tool_plan",
+                slots={
+                    "steps": [
+                        {
+                            "tool": "click_ui",
+                            "args": {
+                                "element_id": "elem_15",
+                                "snapshot": "snap-expired",
+                                "app": "brave",
+                            },
+                        }
+                    ]
+                },
+            )
+        )
+
+        self.assertTrue(result.ok)
+        self.assertEqual(
+            [argv for argv, _ in runner.calls],
+            [
+                list(first_click),
+                [
+                    "peekaboo",
+                    "click",
+                    "--on",
+                    "elem_15",
+                    "--app",
+                    "Brave Browser",
+                    "--snapshot",
+                    "latest",
+                    "--foreground",
+                    "--json",
+                ],
+            ],
+        )
+
+    def test_open_obsidian_note_uses_new_note_script(self):
+        runner = FakeRunner()
+        executor = PeekabooToolExecutor(run_command=runner)
+
+        result = executor.execute(
+            Intent(
+                name="tool_plan",
+                slots={
+                    "steps": [
+                        {"tool": "open_obsidian_note", "args": {"text": "Pranjal"}}
+                    ]
+                },
+            )
+        )
+
+        self.assertTrue(result.ok)
+        self.assertEqual(len(runner.calls), 1)
+        argv, stdin = runner.calls[0]
+        self.assertEqual(argv[0], "osascript")
+        self.assertEqual(argv[1], "-e")
+        self.assertIn('click menu item "New note"', argv[2])
+        self.assertEqual(argv[-1], "Pranjal")
+        self.assertIsNone(stdin)
+
     def test_observe_screen_summarizes_peekaboo_json_for_context(self):
         command = ("peekaboo", "see", "--json", "--app", "Brave Browser")
         runner = FakeRunner(
@@ -495,6 +579,55 @@ class PeekabooToolExecutorTest(unittest.TestCase):
             ["New tab", "Address and search bar"],
         )
         self.assertIn("relevant_elements", payload)
+
+    def test_observe_screen_adds_screenshot_path_when_enabled(self):
+        command = ("peekaboo", "see", "--json", "--app", "Brave Browser")
+
+        class ScreenshotRunner(FakeRunner):
+            def __call__(self, argv, *, stdin=None):
+                argv_list = list(argv)
+                self.calls.append((argv_list, stdin))
+                if argv_list and argv_list[0] == "/usr/sbin/screencapture":
+                    Path(argv_list[-1]).write_bytes(b"fake-png")
+                    return subprocess.CompletedProcess(
+                        args=argv_list,
+                        returncode=0,
+                        stdout=b"",
+                        stderr=b"",
+                    )
+                stdout = self.responses.get(tuple(argv_list), b"")
+                return subprocess.CompletedProcess(
+                    args=argv_list,
+                    returncode=0,
+                    stdout=stdout,
+                    stderr=b"",
+                )
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            runner = ScreenshotRunner(
+                responses={
+                    command: b'{"snapshot_id":"snap-1","elements":[{"id":"B1","label":"New tab"}]}'
+                }
+            )
+            executor = PeekabooToolExecutor(
+                run_command=runner,
+                screenshot_dir=temp_dir,
+                include_screenshots=True,
+            )
+
+            result = executor.execute(
+                Intent(
+                    name="tool_plan",
+                    slots={"steps": [{"tool": "observe_screen", "args": {"app": "brave"}}]},
+                )
+            )
+
+            self.assertTrue(result.ok)
+            payload = json.loads(result.message)
+            self.assertEqual(payload["screenshot_mime_type"], "image/png")
+            self.assertTrue(Path(payload["screenshot_path"]).exists())
+            self.assertEqual(Path(payload["screenshot_path"]).read_bytes(), b"fake-png")
+            self.assertEqual(runner.calls[-1][0][0], "/usr/sbin/screencapture")
 
     def test_observe_screen_ranks_and_compresses_relevant_elements(self):
         command = ("peekaboo", "see", "--json", "--app", "WhatsApp")
@@ -553,7 +686,7 @@ class PeekabooToolExecutorTest(unittest.TestCase):
         self.assertEqual(payload["relevant_elements"][0]["matched_terms"], ["pallavi"])
         self.assertNotIn("whats happening", payload["relevant_elements"][0]["label"])
 
-    def test_observe_screen_adds_send_message_task_hints(self):
+    def test_observe_screen_adds_input_candidates_without_task_hints(self):
         command = ("peekaboo", "see", "--json", "--app", "Slack")
         runner = FakeRunner(
             responses={
@@ -596,55 +729,13 @@ class PeekabooToolExecutorTest(unittest.TestCase):
 
         self.assertTrue(result.ok)
         payload = json.loads(result.message)
-        self.assertEqual(payload["task_hints"]["intent_family"], "send_message")
-        self.assertEqual(payload["task_hints"]["message_text"], "Hi")
-        self.assertEqual(payload["task_hints"]["recipient"], "Pranjal")
-        self.assertEqual(payload["task_hints"]["active_context"]["label"], "Pranjal (DM) - Proximity - Slack")
-        self.assertEqual(payload["task_hints"]["input_candidates"][0]["id"], "elem_2")
-        self.assertIn("regex task hints", payload["compression"]["ranking"])
-
-    def test_observe_screen_adds_slack_navigation_hint_when_recipient_missing(self):
-        command = ("peekaboo", "see", "--json", "--app", "Slack")
-        runner = FakeRunner(
-            responses={
-                command: json.dumps(
-                    {
-                        "snapshot_id": "snap-slack",
-                        "elements": [
-                            {
-                                "id": "elem_1",
-                                "label": "general (Channel) - Proximity - Slack",
-                                "role": "group",
-                                "bounds": {"x": 156, "y": 108, "width": 1200, "height": 800},
-                            },
-                            {
-                                "id": "elem_2",
-                                "label": "Slack",
-                                "role": "menu",
-                                "bounds": {"x": 44, "y": 0, "width": 56, "height": 33},
-                            },
-                        ],
-                    }
-                ).encode("utf-8")
-            }
-        )
-        executor = PeekabooToolExecutor(run_command=runner)
-
-        result = executor.execute(
-            Intent(
-                name="tool_plan",
-                raw_text="open slack send HI to Pranjal",
-                slots={"steps": [{"tool": "observe_screen", "args": {"app": "Slack"}}]},
-            )
-        )
-
-        self.assertTrue(result.ok)
-        payload = json.loads(result.message)
-        self.assertEqual(payload["task_hints"]["message_text"], "HI")
-        self.assertEqual(payload["task_hints"]["recipient"], "Pranjal")
-        suggested = payload["task_hints"]["navigation_hint"]["suggested_steps"]
-        self.assertEqual(suggested[0], {"tool": "press_hotkey", "args": {"keys": "cmd+k", "app": "Slack"}})
-        self.assertEqual(suggested[1], {"tool": "type_text", "args": {"text": "Pranjal", "app": "Slack"}})
+        self.assertNotIn("task_hints", payload)
+        root = next(element for element in payload["elements"] if element["id"] == "elem_1")
+        self.assertFalse(root["clickable"])
+        self.assertEqual(root["ui_kind"], "root_container")
+        self.assertEqual(payload["input_candidates"][0]["id"], "elem_2")
+        self.assertEqual(payload["input_candidates"][0]["label"], "Message Pranjal")
+        self.assertIn("role priority", payload["compression"]["ranking"])
 
     def test_observe_screen_launches_app_and_retries_when_window_is_missing(self):
         observe = ("peekaboo", "see", "--json", "--app", "Brave Browser")

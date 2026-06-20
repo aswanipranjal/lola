@@ -1,211 +1,234 @@
- can you explain the sample rate in the mean while? how is sound converted to float values and parsed
-  into ASR? explain to me the technicalities of this
+# How Lola Audio And ASR Work
 
+This document explains how microphone sound becomes text in Lola.
 
-• Sample Rate
+## Sample Rate
 
-  A microphone captures air pressure changes over time. sample_rate is how many measurements per second we
-  take.
+A microphone measures air pressure changes over time. `sample_rate` is the
+number of measurements per second.
 
-  In Lola we default to:
+Lola processes ASR audio at:
 
-  sample_rate = 16000
+```text
+16000 samples per second
+```
 
-  That means 16,000 audio samples per second.
+16 kHz is common for speech ASR because speech information mostly sits below
+8 kHz, and by Nyquist a 16 kHz stream can represent frequencies up to 8 kHz.
+It also reduces CPU and memory compared with 44.1 or 48 kHz.
 
-  Why 16 kHz?
+Many macOS microphones, including built-in MacBook microphones, capture
+natively at 48 kHz. Lola separates:
 
-  - Most ASR models expect 16 kHz mono audio.
-  - Human speech is mostly useful below ~8 kHz.
-  - By Nyquist, 16 kHz sampling can represent frequencies up to 8 kHz.
-  - Lower sample rate means less CPU and less data than 44.1/48 kHz.
-  - Whisper/faster-whisper, Sherpa, Moonshine-style ASR paths commonly consume 16 kHz speech audio.
+- `capture_sample_rate`: the hardware stream rate, often 48 kHz.
+- `sample_rate`: the processing rate sent to VAD/ASR, normally 16 kHz.
 
-  Your Mac mic may physically run at 48 kHz. Lola can now open the selected
-  input device at that native capture rate and resample the audio blocks to
-  16 kHz before VAD/ASR. In this split, `capture_sample_rate` describes the
-  hardware stream and `sample_rate` describes the processing rate sent to ASR.
+By default, `--capture-sample-rate auto` opens the selected device at its
+native/default rate and resamples internally to `--sample-rate 16000`.
 
-  Blocks
+## Blocks
 
-  We read audio in chunks, not one sample at a time.
+Lola reads microphone audio in short blocks:
 
-  In Lola:
+```text
+block_ms = 30
+block_size = sample_rate * block_ms / 1000
+```
 
-  block_ms = 30
-  block_size = sample_rate * block_ms / 1000
+At 16 kHz:
 
-  So:
+```text
+16000 * 30 / 1000 = 480 samples
+```
 
-  16000 * 30 / 1000 = 480 samples
+So every processing block is about 30 ms of audio.
 
-  Every block is roughly 30 ms of audio.
+## Float Samples
 
-  That means the mic stream gives Lola chunks like:
+Microphone hardware usually captures PCM audio. A common raw format is signed
+16-bit integer samples:
 
-  [0.0012, -0.0031, 0.0048, ...]  # 480 float samples
+```text
+-32768 to +32767
+```
 
-  Float Values
+Lola opens the `sounddevice` input stream as:
 
-  The microphone hardware originally captures integer PCM audio. Common raw formats are 16-bit integers:
+```text
+dtype = float32
+channels = 1
+```
 
-  -32768 to +32767
+So Lola receives normalized mono float samples:
 
-  Those represent waveform amplitude.
+```text
+-1.0 to +1.0
+```
 
-  Lola opens the mic stream as:
+Conceptually:
 
-  dtype="float32"
-  channels=1
+```text
+int16 -32768 -> -1.0
+int16      0 ->  0.0
+int16  32767 ->  1.0
+```
 
-  So sounddevice gives us normalized floating point samples:
+A quiet block may look like:
 
-  -1.0 to +1.0
+```python
+[0.0001, -0.0002, 0.0003, ...]
+```
 
-  Conceptually:
+Speech produces larger amplitude swings:
 
-  int16 -32768 -> -1.0
-  int16      0 ->  0.0
-  int16  32767 ->  1.0
+```python
+[0.02, -0.04, 0.06, ...]
+```
 
-  A quiet room might produce values near zero:
+Clipping is near `1.0` or `-1.0`.
 
-  0.0001, -0.0002, 0.0003
+## Mono Audio
 
-  Speech might produce larger values:
+Lola requests one channel. ASR generally expects mono speech audio, so stereo
+input would be downmixed or avoided.
 
-  0.02, -0.04, 0.06
+## VAD
 
-  Clipping would be near:
+Voice activity detection decides when to start and stop buffering an utterance.
+Lola has three VAD modes for the Parakeet microphone path:
 
-  1.0 or -1.0
+- `silero`: neural speech probability. Recommended for noisy-room demos.
+- `adaptive`: RMS loudness with an adaptive idle-noise floor.
+- `fixed`: RMS loudness with static thresholds.
 
-  Mono
+### Silero VAD
 
-  We request:
+Silero returns a speech probability per audio block. Lola starts recording when
+probability stays above `--silero-start-probability` and keeps recording while
+probability remains above `--silero-stop-probability`.
 
-  channels=1
+Useful defaults:
 
-  That means mono audio: one stream of samples.
+```bash
+--vad-mode silero
+--silero-start-probability 0.50
+--silero-stop-probability 0.35
+```
 
-  If stereo existed, it would be two values per time step:
+Raise start probability to reject more background speech. Lower it if Lola
+misses your commands.
 
-  left, right, left, right...
+Silero is speech detection, not speaker verification. It cannot reliably
+separate your voice from another loud nearby human voice.
 
-  But ASR generally wants mono, so we avoid that and request one channel.
+### RMS VAD
 
-  VAD
+RMS is root mean square amplitude:
 
-  Before ASR, Lola checks whether the block contains likely speech.
+```text
+rms = sqrt(mean(sample * sample))
+```
 
-  The simple metric is RMS: root mean square amplitude.
+For:
 
-  For a block:
+```python
+[0.01, -0.01, 0.02, -0.02]
+```
 
-  rms = sqrt(mean(sample * sample))
+The RMS is:
 
-  Example:
+```text
+sqrt(mean([0.0001, 0.0001, 0.0004, 0.0004])) = 0.0158
+```
 
-  [0.01, -0.01, 0.02, -0.02]
+Adaptive RMS mode tracks idle noise and derives a dynamic threshold:
 
-  Squares:
+```text
+effective_start = max(start_threshold, noise_floor * noise_multiplier)
+```
 
-  0.0001, 0.0001, 0.0004, 0.0004
+Example:
 
-  Mean:
+```text
+noise_floor = 0.004
+noise_multiplier = 8
+effective_start = 0.032
+```
 
-  0.00025
+This helps with steady background noise and low-level room noise. It does not
+solve competing speech.
 
-  Square root:
+## Utterances
 
-  0.0158
+When VAD detects speech, Lola buffers processing-rate blocks until silence or
+the max utterance duration. The result is:
 
-  That gives one loudness number for the block.
+```python
+AudioUtterance(
+    samples=(0.001, -0.002, ...),
+    sample_rate=16000,
+)
+```
 
-  Lola compares RMS to thresholds:
+## Parakeet ASR
 
-  start_threshold = 0.015
-  stop_threshold  = 0.010
+The active ASR path is:
 
-  If idle RMS crosses start threshold, Lola starts recording an utterance. It keeps buffering blocks until
-  enough silence appears. Then it emits one AudioUtterance.
+```text
+AudioUtterance
+-> temporary 16 kHz mono WAV
+-> NeMo ASRModel.transcribe()
+-> SpeechSegment(text=...)
+```
 
-  So the shape is:
+Parakeet is batch ASR in Lola today. It does not emit streaming partials.
 
-  mic blocks -> RMS/VAD -> buffered utterance
+The default model is:
 
-  Adaptive VAD
+```text
+nvidia/parakeet-tdt_ctc-110m
+```
 
-  With adaptive mode, Lola tracks the idle noise floor.
+The first run may download and initialize the model. After the model is loaded,
+subsequent utterances are much faster.
 
-  If the room noise is around:
+## Sherpa ASR
 
-  rms = 0.004
+Sherpa is wired as a streaming experiment:
 
-  and noise_multiplier = 6, the dynamic start threshold becomes roughly:
+```text
+microphone blocks
+-> Sherpa streaming recognizer
+-> partial/final text events
+```
 
-  0.004 * 6 = 0.024
+It requires local ONNX model files:
 
-  So distant/steady noise is less likely to trigger recording.
+- `tokens.txt`
+- `encoder.onnx`
+- `decoder.onnx`
+- `joiner.onnx`
 
-  The effective threshold is:
+Sherpa can also use an optional Silero VAD ONNX model.
 
-  max(start_threshold, noise_floor * noise_multiplier)
+## End To End
 
-  This helps with background hum or general room noise. It does not reliably separate your voice from
-  another nearby human voice.
+Current microphone demo:
 
-  ASR Input
+```text
+microphone
+-> sounddevice InputStream
+-> native capture-rate float32 blocks
+-> resample to 16 kHz mono blocks
+-> Silero/adaptive/fixed VAD
+-> buffered AudioUtterance
+-> Parakeet transcriber
+-> SpeechSegment(text="open brave browser")
+-> OpenAI or Ollama planner
+-> AgentRuntime
+-> ToolExecutor
+```
 
-  Once VAD emits an utterance, Lola has:
-
-  AudioUtterance(
-      samples=(0.001, -0.002, ...),
-      sample_rate=16000,
-  )
-
-  For faster-whisper:
-
-  audio = np.asarray(utterance.samples, dtype=np.float32)
-  model.transcribe(audio, ...)
-
-  So faster-whisper receives a NumPy float32 array at 16 kHz.
-
-  For Parakeet currently:
-
-  AudioUtterance -> temporary 16 kHz WAV -> NeMo model.transcribe()
-
-  Because NeMo’s high-level transcribe API usually expects file paths.
-
-  For Moonshine:
-
-  Moonshine owns more of the mic pipeline itself. Lola gives it device/sample rate settings, and Moonshine
-  streams audio internally, then emits partial/final text events back to Lola.
-
-  End To End
-
-  For faster-whisper / Parakeet:
-
-  microphone
-  -> sounddevice InputStream
-  -> 16 kHz mono float32 blocks
-  -> RMS/adaptive VAD
-  -> buffered AudioUtterance
-  -> ASR model
-  -> SpeechSegment(text="open brave browser")
-  -> Ollama intent parser
-  -> tool executor
-
-  For Moonshine:
-
-  microphone
-  -> Moonshine MicTranscriber
-  -> Moonshine streaming VAD/ASR
-  -> partial/final transcript events
-  -> SpeechSegment
-  -> intent parser
-  -> tool executor
-
-  The key point: ASR does not parse “sound” directly from the microphone hardware. It receives a numerical
-  waveform: a sequence of normalized amplitude samples over time. The sample rate tells the model how much
-  real time those numbers represent.
+The key point: ASR does not parse "sound" directly. It receives a numerical
+waveform, which is a sequence of normalized amplitude samples over time. The
+sample rate tells the model how much real time those numbers represent.

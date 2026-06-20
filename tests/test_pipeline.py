@@ -22,9 +22,13 @@ class VoiceAgentTest(unittest.TestCase):
         self.assertEqual(
             logs,
             [
-                "listening; type 'quit' to stop.",
+                "listening....",
+                "heard: background words",
                 "ignored: background words",
+                "listening....",
+                "heard: lola open safari",
                 "ok: dry-run: open_app {'app': 'Safari'}",
+                "listening....",
             ],
         )
 
