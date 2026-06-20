@@ -1,6 +1,12 @@
 import unittest
 
-from lola.cli import _parse_device, parse_args
+from lola.asr import (
+    FasterWhisperTranscriber,
+    MicrophoneASR,
+    MoonshineMicASR,
+    ParakeetTranscriber,
+)
+from lola.cli import _parse_device, build_asr, parse_args
 
 
 class CliTest(unittest.TestCase):
@@ -64,6 +70,119 @@ class CliTest(unittest.TestCase):
         self.assertEqual(args.moonshine_update_interval, 0.2)
         self.assertTrue(args.moonshine_word_timestamps)
         self.assertTrue(args.stream_segments)
+
+    def test_builds_faster_whisper_mic_asr_with_model_vad_enabled(self):
+        args = parse_args(
+            [
+                "--input",
+                "mic",
+                "--asr-provider",
+                "faster-whisper",
+                "--model",
+                "base",
+                "--model-device",
+                "cpu",
+                "--compute-type",
+                "int8",
+                "--beam-size",
+                "1",
+                "--language",
+                "en",
+                "--device",
+                "0",
+            ]
+        )
+
+        asr = build_asr(args)
+
+        self.assertIsInstance(asr, MicrophoneASR)
+        self.assertIsInstance(asr._transcriber, FasterWhisperTranscriber)
+        self.assertEqual(asr._config.device, 0)
+        self.assertEqual(asr._transcriber._config.model_size, "base")
+        self.assertEqual(asr._transcriber._config.device, "cpu")
+        self.assertEqual(asr._transcriber._config.compute_type, "int8")
+        self.assertEqual(asr._transcriber._config.beam_size, 1)
+        self.assertEqual(asr._transcriber._config.language, "en")
+        self.assertTrue(asr._transcriber._config.vad_filter)
+
+    def test_can_disable_faster_whisper_model_vad(self):
+        args = parse_args(
+            [
+                "--input",
+                "mic",
+                "--asr-provider",
+                "faster-whisper",
+                "--disable-model-vad",
+            ]
+        )
+
+        asr = build_asr(args)
+
+        self.assertIsInstance(asr, MicrophoneASR)
+        self.assertIsInstance(asr._transcriber, FasterWhisperTranscriber)
+        self.assertFalse(asr._transcriber._config.vad_filter)
+
+    def test_builds_moonshine_streaming_mic_asr(self):
+        args = parse_args(
+            [
+                "--input",
+                "mic",
+                "--asr-provider",
+                "moonshine",
+                "--moonshine-language",
+                "en",
+                "--moonshine-model",
+                "small-streaming",
+                "--moonshine-update-interval",
+                "0.2",
+                "--moonshine-word-timestamps",
+                "--stream-segments",
+                "--debug-audio",
+                "--device",
+                "0",
+            ]
+        )
+
+        asr = build_asr(args)
+
+        self.assertIsInstance(asr, MoonshineMicASR)
+        self.assertEqual(asr._config.language, "en")
+        self.assertEqual(asr._config.model, "small-streaming")
+        self.assertEqual(asr._config.update_interval, 0.2)
+        self.assertEqual(asr._config.device, 0)
+        self.assertTrue(asr._config.debug_audio)
+        self.assertTrue(asr._config.print_stream)
+        self.assertTrue(asr._config.word_timestamps)
+
+    def test_builds_parakeet_mic_asr(self):
+        args = parse_args(
+            [
+                "--input",
+                "mic",
+                "--asr-provider",
+                "parakeet",
+                "--parakeet-model",
+                "nvidia/parakeet-test",
+                "--parakeet-device",
+                "cpu",
+                "--parakeet-batch-size",
+                "2",
+                "--language",
+                "en",
+                "--device",
+                "0",
+            ]
+        )
+
+        asr = build_asr(args)
+
+        self.assertIsInstance(asr, MicrophoneASR)
+        self.assertIsInstance(asr._transcriber, ParakeetTranscriber)
+        self.assertEqual(asr._config.device, 0)
+        self.assertEqual(asr._transcriber._config.model_name, "nvidia/parakeet-test")
+        self.assertEqual(asr._transcriber._config.device, "cpu")
+        self.assertEqual(asr._transcriber._config.batch_size, 2)
+        self.assertEqual(asr._transcriber._config.language, "en")
 
     def test_parses_sherpa_flags(self):
         args = parse_args(

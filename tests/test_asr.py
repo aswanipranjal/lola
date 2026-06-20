@@ -12,6 +12,8 @@ from lola.asr import (
     _MoonshineEventSink,
     MicrophoneASR,
     MicrophoneConfig,
+    ParakeetConfig,
+    ParakeetTranscriber,
     SherpaConfig,
     SherpaStreamingASR,
     SpectralNoiseReducer,
@@ -135,6 +137,28 @@ class FasterWhisperTranscriberTest(unittest.TestCase):
         self.assertTrue(model.kwargs["vad_filter"])
 
 
+class ParakeetTranscriberTest(unittest.TestCase):
+    def test_transcribes_with_fake_model(self):
+        model = FakeParakeetModel()
+        transcriber = ParakeetTranscriber(
+            ParakeetConfig(model_name="nvidia/parakeet-test", device="cpu", language="en"),
+            model_factory=model,
+        )
+
+        segment = transcriber.transcribe(
+            AudioUtterance(samples=(0.1, -0.2, 0.3), sample_rate=16_000)
+        )
+
+        self.assertIsNotNone(segment)
+        assert segment is not None
+        self.assertEqual(segment.text, "open brave browser")
+        self.assertEqual(segment.language, "en")
+        self.assertEqual(model.model_name, "nvidia/parakeet-test")
+        self.assertEqual(model.device, "cpu")
+        self.assertEqual(model.batch_size, 1)
+        self.assertTrue(model.wav_seen)
+
+
 class MoonshineEventSinkTest(unittest.TestCase):
     def test_logs_partial_and_emits_completed_segments(self):
         event_queue = FakeQueue()
@@ -222,8 +246,33 @@ class FakeWhisperModel:
         return iter([FakeSegment(" lola open safari ")]), FakeInfo("en", 0.91)
 
 
+class FakeParakeetModel:
+    def __init__(self) -> None:
+        self.model_name = None
+        self.device = None
+        self.batch_size = None
+        self.wav_seen = False
+
+    def __call__(self, model_name):
+        self.model_name = model_name
+        return self
+
+    def to(self, device):
+        self.device = device
+
+    def transcribe(self, audio, batch_size=1):
+        self.batch_size = batch_size
+        self.wav_seen = Path(audio[0]).is_file()
+        return [FakeParakeetResult(" open brave browser ")]
+
+
 @dataclass(frozen=True)
 class FakeSegment:
+    text: str
+
+
+@dataclass(frozen=True)
+class FakeParakeetResult:
     text: str
 
 

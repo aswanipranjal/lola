@@ -13,6 +13,8 @@ from .asr import (
     MoonshineMicASR,
     MicrophoneASR,
     MicrophoneConfig,
+    ParakeetConfig,
+    ParakeetTranscriber,
     SherpaConfig,
     SherpaStreamingASR,
     print_input_devices,
@@ -103,6 +105,15 @@ def build_asr(args: argparse.Namespace):
                 vad_buffer_seconds=args.sherpa_vad_buffer_seconds,
                 debug_audio=args.debug_audio,
                 print_stream=args.stream_segments,
+            )
+        )
+    elif args.asr_provider == "parakeet":
+        transcriber = ParakeetTranscriber(
+            ParakeetConfig(
+                model_name=args.parakeet_model,
+                device=args.parakeet_device,
+                batch_size=args.parakeet_batch_size,
+                language=args.language or "en",
             )
         )
     else:
@@ -208,7 +219,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--asr-provider",
-        choices=("faster-whisper", "moonshine", "sherpa"),
+        choices=("faster-whisper", "moonshine", "sherpa", "parakeet"),
         default="faster-whisper",
         help="ASR provider for --input mic.",
     )
@@ -308,6 +319,21 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--stream-segments",
         action="store_true",
         help="Print streaming ASR partial/final transcript segments.",
+    )
+    parser.add_argument(
+        "--parakeet-model",
+        default="nvidia/parakeet-tdt_ctc-110m",
+        help="NVIDIA NeMo Parakeet model name or local model path.",
+    )
+    parser.add_argument(
+        "--parakeet-device",
+        help="Optional torch device for Parakeet, for example cpu, cuda, or mps.",
+    )
+    parser.add_argument(
+        "--parakeet-batch-size",
+        type=int,
+        default=1,
+        help="Batch size for Parakeet utterance transcription.",
     )
     parser.add_argument("--sherpa-tokens", help="Path to Sherpa tokens.txt.")
     parser.add_argument("--sherpa-encoder", help="Path to Sherpa encoder ONNX model.")

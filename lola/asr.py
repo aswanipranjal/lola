@@ -8,8 +8,11 @@ VAD, and model choices are finalized.
 from __future__ import annotations
 
 import math
+import os
 import queue
+import tempfile
 import time
+import wave
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -886,6 +889,59 @@ class FasterWhisperTranscriber:
         return self._model
 
 
+@dataclass(frozen=True)
+class ParakeetConfig:
+    model_name: str = "nvidia/parakeet-tdt_ctc-110m"
+    device: str | None = None
+    batch_size: int = 1
+    language: str = "en"
+
+
+class ParakeetTranscriber:
+    """Transcribe complete utterances with NVIDIA NeMo Parakeet."""
+
+    def __init__(
+        self,
+        config: ParakeetConfig | None = None,
+        model_factory: Callable[..., Any] | None = None,
+    ) -> None:
+        self._config = config or ParakeetConfig()
+        self._model_factory = model_factory
+        self._model: Any | None = None
+
+    def transcribe(self, utterance: AudioUtterance) -> SpeechSegment | None:
+        if utterance.sample_rate != 16_000:
+            raise ValueError("ParakeetTranscriber expects 16 kHz audio samples")
+
+        model = self._get_model()
+        path = _write_temp_wav(utterance)
+        try:
+            result = model.transcribe([path], batch_size=self._config.batch_size)
+        finally:
+            try:
+                os.unlink(path)
+            except FileNotFoundError:
+                pass
+
+        text = _parakeet_result_text(result)
+        if not text:
+            return None
+        return SpeechSegment(
+            text=text,
+            language=self._config.language,
+            confidence=None,
+            final=True,
+        )
+
+    def _get_model(self) -> Any:
+        if self._model is None:
+            factory = self._model_factory or _load_parakeet_model_factory()
+            self._model = factory(self._config.model_name)
+            if self._config.device and hasattr(self._model, "to"):
+                self._model.to(self._config.device)
+        return self._model
+
+
 def _sounddevice_blocks(config: MicrophoneConfig) -> Iterator[Iterable[float]]:
     try:
         import sounddevice as sd
@@ -985,6 +1041,18 @@ def _load_faster_whisper_model_factory() -> Callable[..., Any]:
             "dependency. Install project dependencies before using --input mic."
         ) from exc
     return WhisperModel
+
+
+def _load_parakeet_model_factory() -> Callable[..., Any]:
+    try:
+        from nemo.collections.asr.models import ASRModel
+    except ImportError as exc:
+        raise RuntimeError(
+            "ParakeetTranscriber could not import NVIDIA NeMo ASR. Install "
+            "`nemo-toolkit[asr]` and ensure NeMo's dependencies are compatible. "
+            f"Original import error: {exc}"
+        ) from exc
+    return ASRModel.from_pretrained
 
 
 def _load_moonshine_mic_transcriber() -> Callable[..., Any]:
@@ -1097,6 +1165,41 @@ def _to_float32_array(samples: tuple[float, ...]) -> Any:
             "Install project dependencies before using microphone input."
         ) from exc
     return np.asarray(samples, dtype=np.float32)
+
+
+def _write_temp_wav(utterance: AudioUtterance) -> str:
+    handle = tempfile.NamedTemporaryFile(suffix=".wav", delete=False)
+    handle.close()
+    with wave.open(handle.name, "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(utterance.sample_rate)
+        wav.writeframes(_pcm16_bytes(utterance.samples))
+    return handle.name
+
+
+def _pcm16_bytes(samples: Iterable[float]) -> bytes:
+    values = bytearray()
+    for sample in _flatten(samples):
+        clamped = max(-1.0, min(1.0, sample))
+        int_sample = int(round(clamped * 32767))
+        values.extend(int_sample.to_bytes(2, byteorder="little", signed=True))
+    return bytes(values)
+
+
+def _parakeet_result_text(result: Any) -> str:
+    if result is None:
+        return ""
+    if isinstance(result, str):
+        return result.strip()
+    if isinstance(result, list | tuple):
+        if not result:
+            return ""
+        return _parakeet_result_text(result[0])
+    text = getattr(result, "text", None)
+    if isinstance(text, str):
+        return text.strip()
+    return str(result).strip()
 
 
 def _load_numpy() -> Any:

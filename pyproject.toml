@@ -8,9 +8,11 @@ dependencies = [
     "faster-whisper>=1.1.0",
     "livekit-agents~=1.4",
     "moonshine-voice>=0.0.62",
+    "nemo-toolkit[asr]>=2.7.3",
     "numpy>=1.26",
     "sherpa-onnx>=1.13.3",
     "sounddevice>=0.4.6",
+    "tokenizers>=0.22.0,<=0.23.0",
 ]
 
 [project.scripts]

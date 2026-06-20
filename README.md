@@ -88,6 +88,24 @@ Sherpa's pretrained model list, then pass the model's `tokens.txt`, `encoder`,
 uses Sherpa online endpoint detection and emits final phrases only when Sherpa
 detects an endpoint.
 
+Run with microphone input and NVIDIA NeMo Parakeet:
+
+```bash
+uv run lola --input mic --asr-provider parakeet \
+  --parakeet-model nvidia/parakeet-tdt_ctc-110m \
+  --parakeet-device cpu \
+  --language en --debug-audio --device 0 \
+  --vad-mode adaptive --noise-multiplier 6
+```
+
+Parakeet currently uses Lola's `MicrophoneASR` path: local mic capture,
+adaptive/fixed RMS VAD, complete utterance buffering, then NeMo batch
+transcription. `nvidia/parakeet-tdt_ctc-110m` is the smaller Parakeet model we
+tested after `nvidia/parakeet-tdt-0.6b-v2` proved too large for quick local
+iteration. The Parakeet dependency stack uses `nemo-toolkit[asr]`; keep
+`tokenizers>=0.22.0,<=0.23.0` pinned because `transformers==4.57.x` rejects
+`tokenizers==0.23.1`.
+
 Run with local Ollama intent recognition:
 
 ```bash
@@ -178,24 +196,28 @@ so the runtime can use true local streaming ASR instead of local batch Whisper.
 
 ## ASR Providers
 
-Lola currently has three microphone ASR paths:
+Lola currently has four microphone ASR paths:
 
 | Provider | Command flag | VAD / segmentation | Best use |
 | --- | --- | --- | --- |
 | faster-whisper | `--asr-provider faster-whisper` | Lola's `MicrophoneASR` uses `fixed` or `adaptive` RMS VAD, then sends complete utterances to faster-whisper. faster-whisper can also run its internal Silero VAD filter inside transcription unless `--disable-model-vad` is set. | Multilingual Whisper baseline and batch accuracy checks. |
 | Moonshine | `--asr-provider moonshine` | Moonshine's `MicTranscriber` owns streaming capture, VAD, and phrase segmentation. Lola receives partial/final transcript events and routes completed phrases through intent parsing. | Lower-latency English command experiments. |
 | Sherpa | `--asr-provider sherpa` | Sherpa online transducer ASR receives live mic blocks, prints partial/final text with `--stream-segments`, and emits endpointed final phrases. Optional `--sherpa-vad-model` enables Sherpa Silero VAD gating before ASR. | English streaming command experiments in noisy rooms. |
+| Parakeet | `--asr-provider parakeet` | Lola's `MicrophoneASR` uses `fixed` or `adaptive` RMS VAD, writes the utterance to a temporary 16 kHz mono WAV, then calls NeMo `ASRModel.transcribe()`. | English batch accuracy experiments with NVIDIA Parakeet models. |
 
 Provider-specific implications:
 
 - `--vad-mode`, `--start-threshold`, `--stop-threshold`, `--noise-multiplier`,
-  and `--denoise` apply to the faster-whisper path only.
+  and `--denoise` apply to the `MicrophoneASR` paths: faster-whisper and
+  Parakeet.
 - Moonshine ignores Lola's RMS VAD because it runs its own streaming
   segmentation internally.
 - `--moonshine-update-interval` controls how often Moonshine emits transcript
   updates while speech is ongoing.
 - Sherpa requires explicit local model files via `--sherpa-tokens`,
   `--sherpa-encoder`, `--sherpa-decoder`, and `--sherpa-joiner`.
+- Parakeet is batch-only in Lola right now. It does not emit streaming partials;
+  use Moonshine or Sherpa for streaming ASR experiments.
 - On the current macOS environment, `sherpa-onnx==1.13.3` installed but import
   failed because its extension expected `libonnxruntime.1.24.4.dylib` while the
   environment had a different ONNX Runtime dylib. Fix the Sherpa runtime/wheel
