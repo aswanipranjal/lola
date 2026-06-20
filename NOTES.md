@@ -14,10 +14,12 @@ microphone -> VAD -> optional denoise -> ASR -> wake word -> intent -> tool
 - Audio input uses `sounddevice`.
 - `MicrophoneASR` reads 16 kHz mono blocks.
 - Default block size is 30 ms.
-- VAD emits full utterances before ASR runs.
+- For faster-whisper, Lola VAD emits full utterances before ASR runs.
 - Batch ASR provider is `faster-whisper`.
 - Streaming ASR provider is `moonshine-voice` for English command latency
   experiments.
+- For Moonshine, Moonshine's `MicTranscriber` owns streaming capture, VAD, and
+  phrase segmentation.
 - Tool execution currently supports dry-run and AppleScript.
 
 The faster-whisper path is not streaming ASR. It waits for VAD to finish an
@@ -43,6 +45,9 @@ the same wake/intent pipeline.
 - `fixed` mode: static RMS thresholds.
 - `adaptive` mode: tracks idle noise floor and derives start/stop thresholds.
 - Adaptive VAD is the default.
+- These modes apply to the faster-whisper path only.
+- Moonshine uses its own built-in streaming VAD/phrase segmentation; Lola
+  receives Moonshine transcript events rather than raw utterances.
 
 Useful flags:
 
@@ -53,6 +58,12 @@ Useful flags:
 --start-threshold 0.015
 --stop-threshold 0.010
 --silence-ms 700
+```
+
+Moonshine's main streaming timing knob is:
+
+```bash
+--moonshine-update-interval 0.25
 ```
 
 ### Denoise
@@ -166,6 +177,10 @@ asr: transcript elapsed=...s language=en text='...'
 ```
 
 - `turbo` produced better output than `base`, but latency is still too high.
+- Moonshine streaming ASR is producing clearer transcripts than the
+  faster-whisper batch path in early local testing.
+- With Moonshine, `--stream-segments` prints partial and final phrases as they
+  are emitted by Moonshine.
 - Heavy nearby human speech remains a problem.
 
 ## Current Limitations
@@ -175,7 +190,9 @@ asr: transcript elapsed=...s language=en text='...'
    needs real noisy-room benchmarking.
 3. CPU faster-whisper can be slow, especially on larger models.
 4. Spectral denoise does not solve competing human speech.
-5. VAD cannot identify the speaker; it only sees audio energy/noise floor.
+5. VAD cannot identify the speaker. Lola's RMS VAD only sees energy/noise
+   floor, and Moonshine's speech segmentation still does not prove the speaker
+   is the enrolled user.
 6. No speaker verification or target-speaker extraction exists yet.
 7. MacBook mic at 48 kHz needs resampling before reliable use with
    faster-whisper.

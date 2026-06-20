@@ -65,6 +65,26 @@ streamed phrases. Add `--moonshine-word-timestamps` to also print word timings
 when the model provides them. The first Moonshine run may download the selected
 model into Moonshine's local cache; later runs use the cached local model.
 
+## ASR Providers
+
+Lola currently has two microphone ASR paths:
+
+| Provider | Command flag | VAD / segmentation | Best use |
+| --- | --- | --- | --- |
+| faster-whisper | `--asr-provider faster-whisper` | Lola's `MicrophoneASR` uses `fixed` or `adaptive` RMS VAD, then sends complete utterances to faster-whisper. faster-whisper can also run its internal Silero VAD filter inside transcription unless `--disable-model-vad` is set. | Multilingual Whisper baseline and batch accuracy checks. |
+| Moonshine | `--asr-provider moonshine` | Moonshine's `MicTranscriber` owns streaming capture, VAD, and phrase segmentation. Lola receives partial/final transcript events and routes completed phrases through wake/intent parsing. | Lower-latency English command experiments. |
+
+Provider-specific implications:
+
+- `--vad-mode`, `--start-threshold`, `--stop-threshold`, `--noise-multiplier`,
+  and `--denoise` apply to the faster-whisper path only.
+- Moonshine ignores Lola's RMS VAD because it runs its own streaming
+  segmentation internally.
+- `--moonshine-update-interval` controls how often Moonshine emits transcript
+  updates while speech is ongoing.
+- The wake phrase is still handled by Lola for both providers. Say commands
+  like `hey lola open safari`.
+
 If the mic appears silent, list input devices and run a short level probe:
 
 ```bash
@@ -80,8 +100,9 @@ commands are not emitted, lower the VAD thresholds:
 uv run lola --input mic --debug-audio --start-threshold 0.005 --stop-threshold 0.003
 ```
 
-For noisy rooms, Lola defaults to adaptive VAD. It estimates the idle noise
-floor and starts recording only when the current RMS rises above a multiplier:
+For noisy rooms on the faster-whisper path, Lola defaults to adaptive VAD. It
+estimates the idle noise floor and starts recording only when the current RMS
+rises above a multiplier:
 
 ```bash
 uv run lola --input mic --debug-audio --device 0 \
@@ -91,9 +112,9 @@ uv run lola --input mic --debug-audio --device 0 \
 
 Increase `--noise-multiplier` to reject more distant speech. Decrease it if
 your own quieter commands are missed. Use `--vad-mode fixed` to return to the
-old static-threshold behavior.
+old static-threshold behavior. These flags do not affect Moonshine.
 
-For heavy room noise, add pre-ASR spectral cleanup:
+For heavy room noise on the faster-whisper path, add pre-ASR spectral cleanup:
 
 ```bash
 uv run lola --input mic --debug-audio --device 0 \
