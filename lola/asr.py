@@ -12,6 +12,7 @@ import queue
 import time
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Protocol
 
 from .events import AudioUtterance, SpeechSegment
@@ -261,6 +262,10 @@ class UtteranceSegmenter:
         self._blocks_seen = 0
         self._last_level_log = 0.0
 
+    @property
+    def is_recording(self) -> bool:
+        return self._recording
+
     def accept(self, block: Iterable[float]) -> AudioUtterance | None:
         samples = tuple(_flatten(block))
         if not samples:
@@ -508,6 +513,261 @@ class MoonshineMicASR:
         )
 
 
+@dataclass(frozen=True)
+class SherpaConfig:
+    tokens: str | None = None
+    encoder: str | None = None
+    decoder: str | None = None
+    joiner: str | None = None
+    language: str = "en"
+    sample_rate: int = 16_000
+    block_size: int = 1_600
+    device: int | str | None = None
+    provider: str = "cpu"
+    num_threads: int = 2
+    decoding_method: str = "greedy_search"
+    max_active_paths: int = 4
+    endpoint_silence: float = 1.2
+    endpoint_rule1_silence: float = 2.4
+    endpoint_max_utterance: float = 20.0
+    hotwords_file: str = ""
+    hotwords_score: float = 1.5
+    blank_penalty: float = 0.0
+    vad_model: str | None = None
+    vad_buffer_seconds: float = 30.0
+    debug_audio: bool = False
+    print_stream: bool = False
+
+
+class SherpaStreamingASR:
+    """Streaming microphone ASR using sherpa-onnx online transducer models."""
+
+    def __init__(
+        self,
+        config: SherpaConfig | None = None,
+        recognizer_factory: Callable[..., Any] | None = None,
+        sherpa_module_factory: Callable[[], Any] | None = None,
+        audio_blocks: Callable[[], Iterator[Iterable[float]]] | None = None,
+        log: Callable[[str], None] = print,
+    ) -> None:
+        self._config = config or SherpaConfig()
+        self._recognizer_factory = recognizer_factory
+        self._sherpa_module_factory = sherpa_module_factory
+        self._audio_blocks = audio_blocks
+        self._log = log
+
+    def listen(self) -> Iterator[SpeechSegment]:
+        recognizer = self._build_recognizer()
+        vad_gate = self._build_vad_gate()
+        if self._config.debug_audio:
+            self._log(
+                "sherpa: listening "
+                f"language={self._config.language} provider={self._config.provider} "
+                f"sample_rate={self._config.sample_rate} "
+                f"block_size={self._config.block_size} "
+                f"device={self._config.device!r} "
+                f"vad={'on' if vad_gate is not None else 'off'}"
+            )
+
+        if vad_gate is None:
+            yield from self._listen_with_endpointing(recognizer)
+            return
+
+        yield from self._listen_with_vad_gate(recognizer, vad_gate)
+
+    def _listen_with_endpointing(self, recognizer: Any) -> Iterator[SpeechSegment]:
+        stream = recognizer.create_stream()
+        last_text = ""
+        line_id = time.monotonic_ns()
+        started = time.perf_counter()
+
+        for block in self._blocks():
+            samples = _to_float32_array(tuple(_flatten(block)))
+            stream.accept_waveform(self._config.sample_rate, samples)
+            while recognizer.is_ready(stream):
+                recognizer.decode_stream(stream)
+
+            text = _sherpa_result_text(recognizer, stream)
+            if text and text != last_text:
+                last_text = text
+                self._log_sherpa_stream("partial", line_id, started, text)
+
+            if not recognizer.is_endpoint(stream):
+                continue
+
+            if last_text:
+                self._log_sherpa_stream("final", line_id, started, last_text)
+                yield SpeechSegment(
+                    text=last_text,
+                    language=self._config.language,
+                    confidence=None,
+                    final=True,
+                )
+            recognizer.reset(stream)
+            last_text = ""
+            line_id = time.monotonic_ns()
+            started = time.perf_counter()
+
+    def _listen_with_vad_gate(
+        self,
+        recognizer: Any,
+        vad_gate: "_SherpaVadGate",
+    ) -> Iterator[SpeechSegment]:
+        for block in self._blocks():
+            samples = _to_float32_array(tuple(_flatten(block)))
+            for speech_samples in vad_gate.accept(samples):
+                started = time.perf_counter()
+                line_id = time.monotonic_ns()
+                text = self._transcribe_speech_segment(recognizer, speech_samples)
+                if not text:
+                    continue
+                self._log_sherpa_stream("final", line_id, started, text)
+                yield SpeechSegment(
+                    text=text,
+                    language=self._config.language,
+                    confidence=None,
+                    final=True,
+                )
+
+    def _transcribe_speech_segment(self, recognizer: Any, samples: Any) -> str:
+        stream = recognizer.create_stream()
+        stream.accept_waveform(self._config.sample_rate, samples)
+        if hasattr(stream, "input_finished"):
+            stream.input_finished()
+        while recognizer.is_ready(stream):
+            recognizer.decode_stream(stream)
+        return _sherpa_result_text(recognizer, stream)
+
+    def _build_recognizer(self) -> Any:
+        self._require_model_files()
+        factory = self._recognizer_factory or _load_sherpa_online_recognizer_factory()
+        return factory(
+            tokens=self._config.tokens,
+            encoder=self._config.encoder,
+            decoder=self._config.decoder,
+            joiner=self._config.joiner,
+            num_threads=self._config.num_threads,
+            sample_rate=self._config.sample_rate,
+            feature_dim=80,
+            enable_endpoint_detection=True,
+            rule1_min_trailing_silence=self._config.endpoint_rule1_silence,
+            rule2_min_trailing_silence=self._config.endpoint_silence,
+            rule3_min_utterance_length=self._config.endpoint_max_utterance,
+            decoding_method=self._config.decoding_method,
+            max_active_paths=self._config.max_active_paths,
+            provider=self._config.provider,
+            hotwords_file=self._config.hotwords_file,
+            hotwords_score=self._config.hotwords_score,
+            blank_penalty=self._config.blank_penalty,
+        )
+
+    def _build_vad_gate(self) -> "_SherpaVadGate | None":
+        if not self._config.vad_model:
+            return None
+        return _SherpaVadGate(
+            model_path=self._config.vad_model,
+            sample_rate=self._config.sample_rate,
+            buffer_seconds=self._config.vad_buffer_seconds,
+            module_factory=self._sherpa_module_factory,
+            log=self._log,
+            debug=self._config.debug_audio,
+        )
+
+    def _require_model_files(self) -> None:
+        required = {
+            "tokens": self._config.tokens,
+            "encoder": self._config.encoder,
+            "decoder": self._config.decoder,
+            "joiner": self._config.joiner,
+        }
+        missing = [name for name, value in required.items() if not value]
+        if missing:
+            flags = ", ".join(f"--sherpa-{name}" for name in missing)
+            raise RuntimeError(f"Sherpa ASR requires local model files: {flags}")
+
+        absent = [str(value) for value in required.values() if value and not Path(value).is_file()]
+        if absent:
+            joined = ", ".join(absent)
+            raise RuntimeError(f"Sherpa ASR model file(s) not found: {joined}")
+
+    def _blocks(self) -> Iterator[Iterable[float]]:
+        if self._audio_blocks is not None:
+            yield from self._audio_blocks()
+            return
+        mic_config = MicrophoneConfig(
+            sample_rate=self._config.sample_rate,
+            block_ms=max(1, round(self._config.block_size * 1000 / self._config.sample_rate)),
+            device=self._config.device,
+            debug_audio=self._config.debug_audio,
+        )
+        yield from _sounddevice_blocks(mic_config)
+
+    def _log_sherpa_stream(
+        self,
+        label: str,
+        line_id: int,
+        started: float,
+        text: str,
+    ) -> None:
+        if not (self._config.print_stream or self._config.debug_audio):
+            return
+        latency_ms = round((time.perf_counter() - started) * 1000)
+        self._log(f"sherpa: {label} line={line_id} latency={latency_ms}ms text={text!r}")
+
+
+class _SherpaVadGate:
+    def __init__(
+        self,
+        model_path: str,
+        sample_rate: int,
+        buffer_seconds: float,
+        module_factory: Callable[[], Any] | None,
+        log: Callable[[str], None],
+        debug: bool,
+    ) -> None:
+        self._model_path = model_path
+        self._sample_rate = sample_rate
+        self._buffer_seconds = buffer_seconds
+        self._module_factory = module_factory
+        self._log = log
+        self._debug = debug
+        self._vad: Any | None = None
+        self._speech_detected = False
+
+    def accept(self, samples: Any) -> Iterator[Any]:
+        vad = self._get_vad()
+        vad.accept_waveform(samples)
+        self._log_state(vad)
+        while not vad.empty():
+            segment = vad.front
+            yield segment.samples
+            vad.pop()
+
+    def _get_vad(self) -> Any:
+        if self._vad is None:
+            if not Path(self._model_path).is_file():
+                raise RuntimeError(f"Sherpa VAD model file not found: {self._model_path}")
+            module = (self._module_factory or _load_sherpa_module)()
+            config = module.VadModelConfig()
+            config.silero_vad.model = self._model_path
+            config.sample_rate = self._sample_rate
+            self._vad = module.VoiceActivityDetector(
+                config,
+                buffer_size_in_seconds=self._buffer_seconds,
+            )
+        return self._vad
+
+    def _log_state(self, vad: Any) -> None:
+        if not self._debug or not hasattr(vad, "is_speech_detected"):
+            return
+        detected = bool(vad.is_speech_detected())
+        if detected == self._speech_detected:
+            return
+        self._speech_detected = detected
+        state = "speech" if detected else "silence"
+        self._log(f"sherpa-vad: {state}")
+
+
 class _MoonshineEventSink:
     def __init__(
         self,
@@ -749,6 +1009,31 @@ def _load_moonshine_model_resolver() -> Callable[..., tuple[str, Any]]:
     return get_model_for_language
 
 
+def _load_sherpa_module() -> Any:
+    try:
+        import sherpa_onnx
+    except ImportError as exc:
+        raise RuntimeError(
+            "SherpaStreamingASR requires the optional 'sherpa-onnx' dependency. "
+            "Install it before using --asr-provider sherpa. On macOS, if import "
+            "fails with a missing libonnxruntime dylib, install a sherpa-onnx "
+            "wheel/runtime combination with matching ONNX Runtime libraries."
+        ) from exc
+    return sherpa_onnx
+
+
+def _load_sherpa_online_recognizer_factory() -> Callable[..., Any]:
+    sherpa_onnx = _load_sherpa_module()
+    return sherpa_onnx.OnlineRecognizer.from_transducer
+
+
+def _sherpa_result_text(recognizer: Any, stream: Any) -> str:
+    result = recognizer.get_result(stream)
+    if isinstance(result, str):
+        return result.strip()
+    return str(getattr(result, "text", result)).strip()
+
+
 def _moonshine_model_arch(model: str) -> Any:
     try:
         from moonshine_voice import ModelArch
@@ -808,8 +1093,8 @@ def _to_float32_array(samples: tuple[float, ...]) -> Any:
         import numpy as np
     except ImportError as exc:
         raise RuntimeError(
-            "FasterWhisperTranscriber requires the optional 'numpy' dependency. "
-            "Install project dependencies before using --input mic."
+            "Microphone ASR requires the optional 'numpy' dependency. "
+            "Install project dependencies before using microphone input."
         ) from exc
     return np.asarray(samples, dtype=np.float32)
 

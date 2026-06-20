@@ -15,6 +15,17 @@ class ToolExecutor(Protocol):
 
 class DryRunToolExecutor:
     def execute(self, intent: Intent) -> ToolResult:
+        if intent.name == "tool_plan":
+            steps = intent.slots.get("steps", [])
+            if isinstance(steps, list):
+                plan = " -> ".join(_format_plan_step(step) for step in steps)
+            else:
+                plan = str(steps)
+            return ToolResult(
+                ok=True,
+                message=f"dry-run plan: {plan}",
+                intent=intent,
+            )
         return ToolResult(
             ok=True,
             message=f"dry-run: {intent.name} {intent.slots}",
@@ -71,3 +82,14 @@ class AppleScriptToolExecutor:
 
 def _escape_applescript(value: str) -> str:
     return value.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def _format_plan_step(step: object) -> str:
+    if not isinstance(step, dict):
+        return str(step)
+    tool = step.get("tool", "unknown")
+    args = step.get("args", {})
+    if not isinstance(args, dict) or not args:
+        return f"{tool}()"
+    args_text = ", ".join(f"{key}={value!r}" for key, value in sorted(args.items()))
+    return f"{tool}({args_text})"

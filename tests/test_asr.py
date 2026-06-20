@@ -1,5 +1,7 @@
 import unittest
 from dataclasses import dataclass
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from lola.asr import (
@@ -10,6 +12,8 @@ from lola.asr import (
     _MoonshineEventSink,
     MicrophoneASR,
     MicrophoneConfig,
+    SherpaConfig,
+    SherpaStreamingASR,
     SpectralNoiseReducer,
     UtteranceSegmenter,
 )
@@ -163,6 +167,50 @@ class MoonshineEventSinkTest(unittest.TestCase):
         self.assertEqual(logs[2], "moonshine: words hey[0.00-0.20s]")
 
 
+class SherpaStreamingASRTest(unittest.TestCase):
+    def test_emits_final_segment_after_endpoint(self):
+        with TemporaryDirectory() as tmpdir:
+            paths = _make_sherpa_model_files(tmpdir)
+            fake_recognizer = FakeSherpaRecognizer(
+                results=["open", "open brave browser"],
+                endpoints=[False, True],
+            )
+            factory_calls = []
+            logs = []
+
+            def recognizer_factory(**kwargs):
+                factory_calls.append(kwargs)
+                return fake_recognizer
+
+            def blocks():
+                yield [0.1, 0.2]
+                yield [0.2, 0.3]
+
+            asr = SherpaStreamingASR(
+                SherpaConfig(
+                    **paths,
+                    language="en",
+                    sample_rate=16_000,
+                    block_size=2,
+                    print_stream=True,
+                ),
+                recognizer_factory=recognizer_factory,
+                audio_blocks=blocks,
+                log=logs.append,
+            )
+
+            segments = list(asr.listen())
+
+        self.assertEqual(len(segments), 1)
+        self.assertEqual(segments[0].text, "open brave browser")
+        self.assertEqual(segments[0].language, "en")
+        self.assertEqual(factory_calls[0]["sample_rate"], 16_000)
+        self.assertTrue(factory_calls[0]["enable_endpoint_detection"])
+        self.assertIn("sherpa: partial", logs[0])
+        self.assertIn("sherpa: final", logs[-1])
+        self.assertTrue(fake_recognizer.reset_called)
+
+
 class FakeWhisperModel:
     def __init__(self) -> None:
         self.audio = None
@@ -191,6 +239,61 @@ class FakeQueue:
 
     def put(self, item) -> None:
         self.items.append(item)
+
+
+def _make_sherpa_model_files(tmpdir: str) -> dict[str, str]:
+    paths = {}
+    for name in ("tokens", "encoder", "decoder", "joiner"):
+        path = Path(tmpdir) / f"{name}.onnx"
+        if name == "tokens":
+            path = Path(tmpdir) / "tokens.txt"
+        path.write_text("fake", encoding="utf-8")
+        paths[name] = str(path)
+    return paths
+
+
+class FakeSherpaRecognizer:
+    def __init__(self, results: list[str], endpoints: list[bool]) -> None:
+        self._results = results
+        self._endpoints = endpoints
+        self.reset_called = False
+
+    def create_stream(self):
+        return FakeSherpaStream()
+
+    def is_ready(self, stream) -> bool:
+        return stream.pending_decode
+
+    def decode_stream(self, stream) -> None:
+        stream.pending_decode = False
+
+    def get_result(self, stream) -> str:
+        index = min(max(stream.accepts - 1, 0), len(self._results) - 1)
+        return self._results[index]
+
+    def is_endpoint(self, stream) -> bool:
+        index = min(max(stream.accepts - 1, 0), len(self._endpoints) - 1)
+        return self._endpoints[index]
+
+    def reset(self, stream) -> bool:
+        self.reset_called = True
+        return True
+
+
+class FakeSherpaStream:
+    def __init__(self) -> None:
+        self.accepts = 0
+        self.pending_decode = False
+        self.finished = False
+
+    def accept_waveform(self, sample_rate, samples) -> None:
+        self.accepts += 1
+        self.pending_decode = True
+        self.sample_rate = sample_rate
+        self.samples = samples
+
+    def input_finished(self) -> None:
+        self.finished = True
 
 
 def fake_moonshine_event(name: str, line):

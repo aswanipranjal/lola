@@ -13,10 +13,12 @@ from .asr import (
     MoonshineMicASR,
     MicrophoneASR,
     MicrophoneConfig,
+    SherpaConfig,
+    SherpaStreamingASR,
     print_input_devices,
     probe_microphone,
 )
-from .intent import IntentParser
+from .intent import IntentParser, OllamaIntentConfig, OllamaIntentParser
 from .pipeline import VoiceAgent
 from .tools import AppleScriptToolExecutor, DryRunToolExecutor
 
@@ -33,10 +35,26 @@ def main() -> None:
     tools = AppleScriptToolExecutor() if args.tools == "applescript" else DryRunToolExecutor()
     agent = VoiceAgent(
         asr=build_asr(args),
-        parser=IntentParser(),
+        parser=build_intent_parser(args),
         tools=tools,
     )
     agent.run()
+
+
+def build_intent_parser(args: argparse.Namespace):
+    fallback = IntentParser()
+    if args.intent_provider == "rule":
+        return fallback
+    return OllamaIntentParser(
+        config=OllamaIntentConfig(
+            model=args.ollama_model,
+            host=args.ollama_host,
+            timeout_seconds=args.ollama_timeout,
+            require_wake_word=args.intent_require_wake,
+        ),
+        fallback=fallback,
+        log=print if args.debug_intent else None,
+    )
 
 
 def build_asr(args: argparse.Namespace):
@@ -58,6 +76,33 @@ def build_asr(args: argparse.Namespace):
                 debug_audio=args.debug_audio,
                 print_stream=args.stream_segments,
                 word_timestamps=args.moonshine_word_timestamps,
+            )
+        )
+    elif args.asr_provider == "sherpa":
+        return SherpaStreamingASR(
+            SherpaConfig(
+                tokens=args.sherpa_tokens,
+                encoder=args.sherpa_encoder,
+                decoder=args.sherpa_decoder,
+                joiner=args.sherpa_joiner,
+                language=args.language or "en",
+                sample_rate=args.sample_rate,
+                block_size=config.block_size,
+                device=config.device,
+                provider=args.sherpa_provider,
+                num_threads=args.sherpa_num_threads,
+                decoding_method=args.sherpa_decoding_method,
+                max_active_paths=args.sherpa_max_active_paths,
+                endpoint_silence=args.sherpa_endpoint_silence,
+                endpoint_rule1_silence=args.sherpa_endpoint_rule1_silence,
+                endpoint_max_utterance=args.sherpa_endpoint_max_utterance,
+                hotwords_file=args.sherpa_hotwords_file or "",
+                hotwords_score=args.sherpa_hotwords_score,
+                blank_penalty=args.sherpa_blank_penalty,
+                vad_model=args.sherpa_vad_model,
+                vad_buffer_seconds=args.sherpa_vad_buffer_seconds,
+                debug_audio=args.debug_audio,
+                print_stream=args.stream_segments,
             )
         )
     else:
@@ -130,8 +175,40 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Print audio levels, VAD transitions, and ASR transcript events.",
     )
     parser.add_argument(
+        "--intent-provider",
+        choices=("rule", "ollama"),
+        default="ollama",
+        help="Intent recognition backend.",
+    )
+    parser.add_argument(
+        "--intent-require-wake",
+        action="store_true",
+        help="Require a wake prefix before Ollama intent recognition.",
+    )
+    parser.add_argument(
+        "--ollama-model",
+        default="llama3.2:3b",
+        help="Local Ollama model used by --intent-provider ollama.",
+    )
+    parser.add_argument(
+        "--ollama-host",
+        default="http://localhost:11434",
+        help="Ollama API host.",
+    )
+    parser.add_argument(
+        "--ollama-timeout",
+        type=float,
+        default=8.0,
+        help="Seconds to wait for an Ollama intent response before falling back.",
+    )
+    parser.add_argument(
+        "--debug-intent",
+        action="store_true",
+        help="Print intent parser fallback/debug messages.",
+    )
+    parser.add_argument(
         "--asr-provider",
-        choices=("faster-whisper", "moonshine"),
+        choices=("faster-whisper", "moonshine", "sherpa"),
         default="faster-whisper",
         help="ASR provider for --input mic.",
     )
@@ -230,7 +307,79 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--stream-segments",
         action="store_true",
-        help="Print Moonshine partial/final streamed transcript segments.",
+        help="Print streaming ASR partial/final transcript segments.",
+    )
+    parser.add_argument("--sherpa-tokens", help="Path to Sherpa tokens.txt.")
+    parser.add_argument("--sherpa-encoder", help="Path to Sherpa encoder ONNX model.")
+    parser.add_argument("--sherpa-decoder", help="Path to Sherpa decoder ONNX model.")
+    parser.add_argument("--sherpa-joiner", help="Path to Sherpa joiner ONNX model.")
+    parser.add_argument(
+        "--sherpa-provider",
+        choices=("cpu", "cuda", "coreml"),
+        default="cpu",
+        help="Sherpa ONNX Runtime execution provider.",
+    )
+    parser.add_argument(
+        "--sherpa-num-threads",
+        type=int,
+        default=2,
+        help="Sherpa neural network compute threads.",
+    )
+    parser.add_argument(
+        "--sherpa-decoding-method",
+        choices=("greedy_search", "modified_beam_search"),
+        default="greedy_search",
+        help="Sherpa decoding method.",
+    )
+    parser.add_argument(
+        "--sherpa-max-active-paths",
+        type=int,
+        default=4,
+        help="Sherpa active paths for modified_beam_search.",
+    )
+    parser.add_argument(
+        "--sherpa-endpoint-silence",
+        type=float,
+        default=1.2,
+        help="Sherpa endpoint trailing silence after non-silence, in seconds.",
+    )
+    parser.add_argument(
+        "--sherpa-endpoint-rule1-silence",
+        type=float,
+        default=2.4,
+        help="Sherpa endpoint trailing silence for rule 1, in seconds.",
+    )
+    parser.add_argument(
+        "--sherpa-endpoint-max-utterance",
+        type=float,
+        default=20.0,
+        help="Sherpa endpoint maximum utterance length, in seconds.",
+    )
+    parser.add_argument(
+        "--sherpa-hotwords-file",
+        help="Optional Sherpa hotwords file for command/app biasing.",
+    )
+    parser.add_argument(
+        "--sherpa-hotwords-score",
+        type=float,
+        default=1.5,
+        help="Sherpa hotword score when --sherpa-hotwords-file is set.",
+    )
+    parser.add_argument(
+        "--sherpa-blank-penalty",
+        type=float,
+        default=0.0,
+        help="Sherpa blank symbol penalty.",
+    )
+    parser.add_argument(
+        "--sherpa-vad-model",
+        help="Optional path to Sherpa Silero VAD ONNX model for neural VAD gating.",
+    )
+    parser.add_argument(
+        "--sherpa-vad-buffer-seconds",
+        type=float,
+        default=30.0,
+        help="Sherpa VAD ring buffer size in seconds.",
     )
     return parser.parse_args(argv)
 

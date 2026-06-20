@@ -6,13 +6,16 @@ readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
     "faster-whisper>=1.1.0",
+    "livekit-agents~=1.4",
     "moonshine-voice>=0.0.62",
     "numpy>=1.26",
+    "sherpa-onnx>=1.13.3",
     "sounddevice>=0.4.6",
 ]
 
 [project.scripts]
 lola = "lola.cli:main"
+lola-livekit = "lola.livekit_runtime:main"
 
 [build-system]
 requires = ["hatchling"]

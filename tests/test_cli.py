@@ -65,6 +65,79 @@ class CliTest(unittest.TestCase):
         self.assertTrue(args.moonshine_word_timestamps)
         self.assertTrue(args.stream_segments)
 
+    def test_parses_sherpa_flags(self):
+        args = parse_args(
+            [
+                "--input",
+                "mic",
+                "--asr-provider",
+                "sherpa",
+                "--sherpa-tokens",
+                "tokens.txt",
+                "--sherpa-encoder",
+                "encoder.onnx",
+                "--sherpa-decoder",
+                "decoder.onnx",
+                "--sherpa-joiner",
+                "joiner.onnx",
+                "--sherpa-provider",
+                "coreml",
+                "--sherpa-num-threads",
+                "4",
+                "--sherpa-decoding-method",
+                "modified_beam_search",
+                "--sherpa-max-active-paths",
+                "8",
+                "--sherpa-endpoint-silence",
+                "0.8",
+                "--sherpa-vad-model",
+                "silero_vad.onnx",
+                "--stream-segments",
+            ]
+        )
+
+        self.assertEqual(args.asr_provider, "sherpa")
+        self.assertEqual(args.sherpa_tokens, "tokens.txt")
+        self.assertEqual(args.sherpa_encoder, "encoder.onnx")
+        self.assertEqual(args.sherpa_decoder, "decoder.onnx")
+        self.assertEqual(args.sherpa_joiner, "joiner.onnx")
+        self.assertEqual(args.sherpa_provider, "coreml")
+        self.assertEqual(args.sherpa_num_threads, 4)
+        self.assertEqual(args.sherpa_decoding_method, "modified_beam_search")
+        self.assertEqual(args.sherpa_max_active_paths, 8)
+        self.assertEqual(args.sherpa_endpoint_silence, 0.8)
+        self.assertEqual(args.sherpa_vad_model, "silero_vad.onnx")
+        self.assertTrue(args.stream_segments)
+
+    def test_parses_ollama_intent_flags(self):
+        args = parse_args(
+            [
+                "--intent-provider",
+                "ollama",
+                "--intent-require-wake",
+                "--ollama-model",
+                "qwen2.5:3b",
+                "--ollama-host",
+                "http://127.0.0.1:11434",
+                "--ollama-timeout",
+                "3",
+                "--debug-intent",
+            ]
+        )
+
+        self.assertEqual(args.intent_provider, "ollama")
+        self.assertTrue(args.intent_require_wake)
+        self.assertEqual(args.ollama_model, "qwen2.5:3b")
+        self.assertEqual(args.ollama_host, "http://127.0.0.1:11434")
+        self.assertEqual(args.ollama_timeout, 3)
+        self.assertTrue(args.debug_intent)
+
+    def test_ollama_intent_provider_is_default(self):
+        args = parse_args([])
+
+        self.assertEqual(args.intent_provider, "ollama")
+        self.assertFalse(args.intent_require_wake)
+
 
 if __name__ == "__main__":
     unittest.main()

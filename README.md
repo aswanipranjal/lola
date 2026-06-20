@@ -15,8 +15,13 @@ This repo now has a runnable end-to-end pipeline scaffold:
    utterances.
 3. `FasterWhisperTranscriber` turns utterances into multilingual transcripts.
 4. `MoonshineMicASR` can run streaming English ASR for lower latency.
-5. `IntentParser` requires a wake prefix such as `lola` or `hey lola`.
-6. `ToolExecutor` executes the parsed intent with either dry-run logging or
+5. `LiveKit` runtime support is available through `lola-livekit` for
+   always-on room audio, transcript streaming, interruption hooks, and dry-run
+   tool orchestration.
+6. `OllamaIntentParser` is the default intent engine and can parse natural
+   commands without a wake prefix; `IntentParser` remains available for strict
+   wake-word commands.
+7. `ToolExecutor` executes the parsed intent with either dry-run logging or
    macOS AppleScript.
 
 Install dependencies:
@@ -65,14 +70,119 @@ streamed phrases. Add `--moonshine-word-timestamps` to also print word timings
 when the model provides them. The first Moonshine run may download the selected
 model into Moonshine's local cache; later runs use the cached local model.
 
+Run with microphone input and Sherpa streaming ASR:
+
+```bash
+uv run lola --input mic --asr-provider sherpa --device 0 --stream-segments \
+  --language en \
+  --sherpa-tokens /path/to/tokens.txt \
+  --sherpa-encoder /path/to/encoder.onnx \
+  --sherpa-decoder /path/to/decoder.onnx \
+  --sherpa-joiner /path/to/joiner.onnx
+```
+
+Sherpa uses local ONNX model files. Download a streaming transducer model from
+Sherpa's pretrained model list, then pass the model's `tokens.txt`, `encoder`,
+`decoder`, and `joiner` paths explicitly. Add `--sherpa-vad-model
+/path/to/silero_vad.onnx` to test Sherpa's neural VAD gate; without it, Lola
+uses Sherpa online endpoint detection and emits final phrases only when Sherpa
+detects an endpoint.
+
+Run with local Ollama intent recognition:
+
+```bash
+uv run lola --input mic --asr-provider moonshine --intent-provider ollama \
+  --ollama-model qwen2.5:14b --stream-segments --device 0
+```
+
+The Ollama parser calls the local Ollama HTTP API at `http://localhost:11434`
+by default. It returns a validated `tool_plan` intent containing an allowlisted
+sequence such as `open_brave_browser -> open_gmail`. Real tool execution for
+plans is intentionally not wired yet; use dry-run output to evaluate whether
+the model is choosing sensible actions from noisy ASR transcripts. By default,
+Ollama intent parsing does not require the wake prefix, so final ASR text such
+as `Can you open Brave browser?` can be parsed while we improve wake/audio
+reliability. Add `--intent-require-wake` to restore strict wake gating. If
+Ollama is unavailable or returns an invalid plan, Lola falls back to the rule
+parser.
+
+Make sure Ollama is running before using the default intent provider:
+
+```bash
+ollama serve
+ollama pull llama3.2:3b
+```
+
+On the current local machine, installed Ollama models observed include
+`qwen2.5:14b`, `qwen3.5:latest`, and `glm-5.1:cloud`; pass one explicitly with
+`--ollama-model` if `llama3.2:3b` is not installed.
+
+## LiveKit Runtime
+
+The classic `lola` CLI still owns the local microphone ASR experiments. The
+new `lola-livekit` entrypoint adds a LiveKit worker path for the runtime we
+want longer term:
+
+```text
+LiveKit room audio -> local STT -> Ollama intent plan -> dry-run tools
+```
+
+Install/sync dependencies:
+
+```bash
+uv sync
+```
+
+Run against LiveKit Agents console mode:
+
+```bash
+uv run lola-livekit --ollama-model qwen2.5:14b console
+```
+
+Run as a worker for a local LiveKit server:
+
+```bash
+livekit-server --dev
+uv run lola-livekit --ollama-model qwen2.5:14b dev
+```
+
+Useful LiveKit flags:
+
+```bash
+--agent-name lola
+--language en
+--stt-provider local-faster-whisper
+--model base
+--model-device cpu
+--compute-type int8
+--livekit-stt-model deepgram/nova-3
+--ollama-model qwen2.5:14b
+--intent-require-wake
+--debug-intent
+```
+
+The LiveKit worker subscribes to audio tracks, runs local VAD and
+faster-whisper by default, sends final text through the same
+`OllamaIntentParser`, and runs validated plans through `DryRunToolExecutor`. If
+new speech starts while a tool task is active, the runtime cancels the active
+task; the current tools are stubs, but the interruption boundary is now in the
+right place for real actions.
+
+The optional `--stt-provider livekit-inference` path uses LiveKit Inference
+(`deepgram/nova-3` by default). That path requires LiveKit API credentials and
+is useful as a managed streaming STT comparison, but it is not the local-first
+default. The next local step is a LiveKit STT adapter around Sherpa or Moonshine
+so the runtime can use true local streaming ASR instead of local batch Whisper.
+
 ## ASR Providers
 
-Lola currently has two microphone ASR paths:
+Lola currently has three microphone ASR paths:
 
 | Provider | Command flag | VAD / segmentation | Best use |
 | --- | --- | --- | --- |
 | faster-whisper | `--asr-provider faster-whisper` | Lola's `MicrophoneASR` uses `fixed` or `adaptive` RMS VAD, then sends complete utterances to faster-whisper. faster-whisper can also run its internal Silero VAD filter inside transcription unless `--disable-model-vad` is set. | Multilingual Whisper baseline and batch accuracy checks. |
-| Moonshine | `--asr-provider moonshine` | Moonshine's `MicTranscriber` owns streaming capture, VAD, and phrase segmentation. Lola receives partial/final transcript events and routes completed phrases through wake/intent parsing. | Lower-latency English command experiments. |
+| Moonshine | `--asr-provider moonshine` | Moonshine's `MicTranscriber` owns streaming capture, VAD, and phrase segmentation. Lola receives partial/final transcript events and routes completed phrases through intent parsing. | Lower-latency English command experiments. |
+| Sherpa | `--asr-provider sherpa` | Sherpa online transducer ASR receives live mic blocks, prints partial/final text with `--stream-segments`, and emits endpointed final phrases. Optional `--sherpa-vad-model` enables Sherpa Silero VAD gating before ASR. | English streaming command experiments in noisy rooms. |
 
 Provider-specific implications:
 
@@ -82,8 +192,15 @@ Provider-specific implications:
   segmentation internally.
 - `--moonshine-update-interval` controls how often Moonshine emits transcript
   updates while speech is ongoing.
-- The wake phrase is still handled by Lola for both providers. Say commands
-  like `hey lola open safari`.
+- Sherpa requires explicit local model files via `--sherpa-tokens`,
+  `--sherpa-encoder`, `--sherpa-decoder`, and `--sherpa-joiner`.
+- On the current macOS environment, `sherpa-onnx==1.13.3` installed but import
+  failed because its extension expected `libonnxruntime.1.24.4.dylib` while the
+  environment had a different ONNX Runtime dylib. Fix the Sherpa runtime/wheel
+  before running the real provider locally.
+- Wake behavior is controlled by the intent provider. The default Ollama path
+  can parse unprefixed final ASR text; the rule parser and
+  `--intent-require-wake` require commands like `hey lola open safari`.
 
 If the mic appears silent, list input devices and run a short level probe:
 
@@ -138,6 +255,30 @@ AppleScript can activate apps and paste text. UI clicking still needs a target
 resolver, which is where Talon, accessibility APIs, or screenshot-based
 inspection should plug in next.
 
+## Intent Providers
+
+Lola currently supports two intent recognition paths:
+
+| Provider | Command flag | Behavior |
+| --- | --- | --- |
+| Rule parser | `--intent-provider rule` | Fast deterministic wake-word parser for simple commands like `lola open safari` and `lola type hello`. |
+| Ollama parser | `--intent-provider ollama` | Default. Sends the command text to a local Ollama model and asks for structured JSON matching Lola's tool-plan schema. |
+
+Useful Ollama flags:
+
+```bash
+--ollama-model llama3.2:3b
+--ollama-host http://localhost:11434
+--ollama-timeout 8
+--intent-require-wake
+--debug-intent
+```
+
+The current tool-plan allowlist is `open_app`, `open_brave_browser`,
+`open_tab`, `open_gmail`, `click`, and `type_text`. The parser validates model
+output before returning an intent, so hallucinated tools are rejected instead of
+being executed.
+
 ## Proposed Architecture
 
 The durable shape should stay modular:
@@ -159,19 +300,29 @@ Good local candidates:
   VAD support and language detection from Whisper.
 - `moonshine-voice`: local streaming ASR optimized for live voice interfaces;
   currently most useful for English command latency experiments.
+- `sherpa-onnx`: wired as the next streaming ASR candidate because it has local
+  streaming ASR, neural VAD options, and speaker-related tooling in the same
+  ecosystem.
 - `whisper.cpp`: strong fit for local macOS deployment and quantized models.
 - Native macOS Speech: good latency, but local/multilingual behavior and
   privacy guarantees need careful validation.
 
-The current implementation supports `faster-whisper` as the batch ASR baseline
-and `moonshine-voice` as the first streaming ASR backend. Keep `whisper.cpp` as
-a later benchmark target if packaging and Apple Silicon runtime performance
-become more important than Python iteration.
+The current implementation supports `faster-whisper` as the batch ASR baseline,
+`moonshine-voice` as the first streaming ASR backend, and `sherpa-onnx` as a
+third streaming candidate focused on English command reliability in noisy rooms
+before revisiting multilingual ASR.
 
 ## Next Milestones
 
-1. Calibrate VAD thresholds against real microphone audio.
-2. Add a Talon executor for reliable clicks and app-context commands.
-3. Add a command confirmation policy for destructive actions.
-4. Add a local event log for transcripts, intents, and tool results.
-5. Benchmark `base`, `small`, and `distil-large-v3` for latency and accuracy.
+1. Download a Sherpa streaming English transducer model and fix the local
+   Sherpa/ONNX Runtime import issue on macOS.
+2. Phase 1: run Sherpa endpointing-only streaming ASR and compare transcript
+   latency/accuracy against Moonshine.
+3. Phase 2: run the same command set with `--sherpa-vad-model` enabled and
+   compare whether neural VAD reduces false starts in noisy-room tests.
+4. Benchmark Sherpa vs Moonshine vs faster-whisper on the same English command
+   set, including noisy-room samples.
+5. Once intent plans are stable, execute simple browser plans such as
+   `open_brave_browser -> open_tab -> open_gmail`.
+6. Later: add speaker verification or target-speaker gating so nearby human
+   speech is less likely to trigger commands.
